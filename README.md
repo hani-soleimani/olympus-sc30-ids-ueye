@@ -61,6 +61,11 @@ The acquisition rate, displayed rate, and motion-to-display latency describe dif
 - **Displayed FPS** is how quickly this Python/OpenCV preview copies, converts, and submits frames to its window. It can be lower than acquisition FPS because of copying, color conversion, window scheduling, and display refresh. This project has now measured the preview on the desktop at approximately 35.8 displayed FPS in the user-run check above.
 - **Motion-to-display latency** is the time from a physical bead moving to that change appearing on screen. Frame-rate measurements alone do not determine it; this requires a timed motion/visual test or a high-speed recording of both the event and display.
 
+## Image processing
+
+- image processing/detection/ contains standalone bead-detection diagnostics.
+- image processing/tracking/ contains the live bead tracker and tracking diagnostics.
+
 ## Experiments
 
 All experiments are standalone scripts and do not import the TWAIN connector:
@@ -75,7 +80,7 @@ All experiments are standalone scripts and do not import the TWAIN connector:
 - `experiments/ids_ueye_color_balance_preview.py` displays a fixed-gain color-corrected BGR8 image and saves the exact raw frame.
 - `camera/ids_ueye_raw_stripe_diagnostic.py` saves an unmodified camera buffer and analyzes column intensity profiles for fixed vertical stripes.
 - `camera/ids_ueye_live_view_compare.py` contains alternate live-view diagnostics.
-- `tracking/ids_ueye_live_bead_tracking.py` is an experimental live bead tracker that records annotated video and per-frame bead positions; see `tracking/README.md`.
+- `image processing/tracking/ids_ueye_live_bead_tracking.py` is an experimental live bead tracker that records annotated video and per-frame bead positions; see `image processing/tracking/README.md`.
 
 For example, close all camera clients and run a reversible rate test with:
 
@@ -88,7 +93,9 @@ For example, close all camera clients and run a reversible rate test with:
 ```text
 camera/       Interactive preview and raw image diagnostics
 experiments/  Capability queries, acquisition benchmarks, and BGR8/color tests
-tracking/     Experimental live bead tracking and documentation
+image processing/
+  detection/  Bead detection diagnostics
+  tracking/   Live tracking and tracking diagnostics
 ```
 
 ## Safety and troubleshooting

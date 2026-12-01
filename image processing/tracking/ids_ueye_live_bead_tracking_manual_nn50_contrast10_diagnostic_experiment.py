@@ -1,7 +1,7 @@
-﻿r"""Live Olympus SC30 IDS acquisition, bead tracking, and annotated MP4 recording.
+r"""Experimental IDS live manual_nn50 tracker with a local-contrast candidate filter.
 
 Run from the project root after closing DP2 and any other camera client:
-    .\.venv\Scripts\python.exe tracking\ids_ueye_live_bead_tracking_identity_safe_v2_experiment.py
+    .\.venv\Scripts\python.exe "image processing\tracking\ids_ueye_live_bead_tracking_manual_nn50_contrast10_diagnostic_experiment.py"
 
 Uses the same validated 24-bit BGR8 camera mode and fixed white-balance gains
 as the color-control preview. Choose an ROI on the first frame, then click
@@ -114,6 +114,33 @@ def detect_candidates(frame, roi, detector, min_size, max_size):
     ]
 
 
+def measure_candidate_local_contrast(gray, point):
+    """Use the metrics diagnostic center disk minus local annulus method."""
+    cx, cy = point.pt
+    diameter = max(float(point.size), 1.0)
+    outer_r = max(5.0, diameter * 1.8)
+    x0, x1 = max(0, int(math.floor(cx-outer_r))), min(gray.shape[1], int(math.ceil(cx+outer_r+1)))
+    y0, y1 = max(0, int(math.floor(cy-outer_r))), min(gray.shape[0], int(math.ceil(cy+outer_r+1)))
+    patch = gray[y0:y1, x0:x1]
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    distance = np.sqrt((xx-cx)**2 + (yy-cy)**2)
+    core = patch[distance <= max(1.0, diameter/2.0)]
+    bg_inner = max(2.0, diameter/2.0 + 1.0)
+    background = patch[(distance >= bg_inner) & (distance <= outer_r)]
+    if core.size:
+        center_mean = float(np.mean(core))
+    else:
+        center_mean = float(gray[min(max(round(cy),0),gray.shape[0]-1), min(max(round(cx),0),gray.shape[1]-1)])
+    background_median = float(np.median(background)) if background.size else float(np.median(patch))
+    return center_mean - background_median
+
+
+def filter_candidates_by_local_contrast(frame, candidates, minimum_contrast):
+    """Keep candidates meeting the fixed diagnostic-method local contrast floor."""
+    gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    return [p for p in candidates if measure_candidate_local_contrast(gray, p) >= minimum_contrast]
+
+
 def choose_seeds(frame, roi, candidates):
     selected = []
     title = "Select beads: left click add, right click undo, Enter accept, Esc cancel"
@@ -156,59 +183,37 @@ def choose_seeds(frame, roi, candidates):
         cv2.destroyWindow(title)
 
 
-def associate(previous, candidates, max_distance, ambiguity_margin=5.0):
-    """Global minimum-distance one-to-one assignment, rejecting near ties."""
-    import itertools
-    active = {tid: state for tid, state in previous.items()
-              if state.get("missed", 0) < MAX_MISSED_FRAMES}
-    tids = sorted(active)
-    dist = {tid: [math.hypot(p.pt[0] - active[tid]["predicted_position"][0],
-                             p.pt[1] - active[tid]["predicted_position"][1])
-                  for p in candidates] for tid in tids}
-    # Enumerate one-to-one candidate assignments; None means no match. Typical selected bead counts are small.
-    choices = [[None] + [i for i,d in enumerate(dist[t]) if d <= max_distance] for t in tids]
-    scored = []
-    for assignment in itertools.product(*choices):
-        used = [i for i in assignment if i is not None]
-        if len(set(used)) != len(used):
-            continue
-        cost = sum(max_distance + 1.0 if i is None else dist[t][i]
-                   for t,i in zip(tids, assignment))
-        scored.append((cost, assignment))
-    scored.sort(key=lambda x:x[0])
-    best = scored[0][1] if scored else tuple(None for _ in tids)
-    ambiguous = set()
-    for k,tid in enumerate(tids):
-        chosen = best[k]
-        if chosen is None:
-            continue
-        # Compare the chosen edge to the closest alternative candidate for this track.
-        alts = [d for i,d in enumerate(dist[tid]) if i != chosen and d <= max_distance]
-        if alts and min(alts) - dist[tid][chosen] <= ambiguity_margin:
-            ambiguous.add(tid)
-        # A competing track must be nearly as close to the chosen candidate to make it ambiguous.
-        competitors = [dist[other][chosen] for other in tids if other != tid]
-        if competitors and min(competitors) - dist[tid][chosen] <= ambiguity_margin:
-            ambiguous.add(tid)
-            for other in tids:
-                if other != tid and dist[other][chosen] - dist[tid][chosen] <= ambiguity_margin:
-                    ambiguous.add(other)
-    matches = {tid:candidates[best[k]] for k,tid in enumerate(tids)
-               if best[k] is not None and tid not in ambiguous}
-    visible, current, log = {}, {}, {}
-    for tid,old in active.items():
-        pred=old["predicted_position"]
-        if tid in matches:
-            p=matches[tid];pos=p.pt
-            vx,vy=pos[0]-old["confirmed_position"][0],pos[1]-old["confirmed_position"][1]
-            current[tid]={"confirmed_position":pos,"predicted_position":pos,"velocity":(vx,vy),"missed":0,"size":p.size,"status":"visible"}
-            visible[tid]=p;status="visible"
-        else:
-            missed=old.get("missed",0)+1;vel=old.get("velocity",(0.0,0.0))
-            next_pred=(pred[0]+vel[0],pred[1]+vel[1]);status="ambiguous" if tid in ambiguous else "missing"
-            current[tid]={**old,"confirmed_position":old["confirmed_position"],"predicted_position":next_pred,"missed":missed,"status":status}
-        log[tid]={"status":status,"confirmed":current[tid]["confirmed_position"],"predicted":current[tid]["predicted_position"],"distances":dist.get(tid,[])}
-    return visible,current,log
+def associate(previous, candidates, max_distance):
+    """Original manual-video greedy nearest-neighbor matcher and miss handling."""
+    pairs = []
+    for bead_id, state in previous.items():
+        px, py = state["position"]
+        for index, point in enumerate(candidates):
+            distance = math.hypot(point.pt[0] - px, point.pt[1] - py)
+            if distance < max_distance:
+                pairs.append((distance, bead_id, index))
+    pairs.sort()
+    assigned_ids, assigned_candidates = set(), set()
+    matches = {}
+    for _, bead_id, index in pairs:
+        if bead_id not in assigned_ids and index not in assigned_candidates:
+            matches[bead_id] = candidates[index]
+            assigned_ids.add(bead_id)
+            assigned_candidates.add(index)
+
+    current = {}
+    visible = {}
+    for bead_id, point in matches.items():
+        state = {"position": point.pt, "missed": 0, "size": point.size}
+        current[bead_id] = state
+        visible[bead_id] = point
+    for bead_id, old in previous.items():
+        if bead_id not in current and old["missed"] < MAX_MISSED_FRAMES:
+            current[bead_id] = {
+                "position": old["position"], "missed": old["missed"] + 1,
+                "size": old.get("size", 0),
+            }
+    return visible, current
 
 
 def annotate(frame, roi, visible, tracks, frame_no, fps, missed_count):
@@ -223,10 +228,10 @@ def annotate(frame, roi, visible, tracks, frame_no, fps, missed_count):
             color = (0, 255, 0)
             label = f"T{bead_id}"
         else:
-            center = (round(state["predicted_position"][0]), round(state["predicted_position"][1]))
+            center = (round(state["position"][0]), round(state["position"][1]))
             radius = 6
-            color = (0, 165, 255) if state.get("status") == "ambiguous" else (0, 0, 255)
-            label = f"T{bead_id} {state.get('status', 'missing').upper()} {state['missed']}"
+            color = (0, 0, 255)
+            label = f"T{bead_id} LOST {state['missed']}"
         cv2.circle(view, center, radius, color, 2, cv2.LINE_AA)
         cv2.drawMarker(view, center, color, cv2.MARKER_CROSS, 10, 1, cv2.LINE_AA)
         cv2.putText(view, label, (center[0] + radius + 3, center[1] - 3),
@@ -248,22 +253,23 @@ def main():
     parser.add_argument("--max-size", type=float, default=21.0,
                         help="maximum detected bead diameter in output pixels")
     parser.add_argument("--match-distance", type=float, default=50.0,
-                        help="maximum frame-to-frame association distance in pixels")
-    parser.add_argument("--ambiguity-margin", type=float, default=5.0,
-                        help="reject assignments with a competing distance within this many pixels")
+                        help="maximum frame-to-frame association distance in pixels (default: 50)")
+    parser.add_argument("--min-local-contrast", type=float, default=10.0,
+                        help="reject candidates below this local grayscale contrast (default: 10)")
     parser.add_argument("--seconds", type=float, default=0.0,
                         help="optional duration after bead selection; 0 runs until Q/Esc")
     args = parser.parse_args()
     if args.exposure_ms <= 0 or args.min_size < 0 or args.max_size <= args.min_size:
         parser.error("exposure must be positive and max-size must exceed min-size")
-    if args.match_distance <= 0 or args.ambiguity_margin < 0 or args.seconds < 0:
-        parser.error("match-distance must be positive and seconds nonnegative")
+    if args.match_distance <= 0 or args.seconds < 0 or args.min_local_contrast < 0:
+        parser.error("match-distance must be positive; seconds and min-local-contrast must be nonnegative")
 
-    output_dir = Path(__file__).resolve().parents[1] / "captures"
+    output_dir = Path(__file__).resolve().parents[2] / "captures"
     output_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    video_path = output_dir / f"live_bead_tracking_{stamp}.mp4"
-    csv_path = output_dir / f"live_bead_tracking_{stamp}.csv"
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    video_path = output_dir / f"live_bead_tracking_manual_nn50_contrastdiag_{stamp}.mp4"
+    csv_path = output_dir / f"live_bead_tracking_manual_nn50_contrastdiag_{stamp}.csv"
+    candidates_log_path = output_dir / f"live_bead_tracking_candidates_contrastdiag_{stamp}.csv"
 
     try:
         dll = ctypes.WinDLL(DLL_PATH)
@@ -529,13 +535,16 @@ def main():
         detector = create_detector()
         seeds_frame = first_frame.copy()
         candidates = detect_candidates(seeds_frame, roi, detector, args.min_size, args.max_size)
-        print(f"Seed frame candidates in ROI: {len(candidates)}")
+        before_contrast = len(candidates)
+        candidates = filter_candidates_by_local_contrast(seeds_frame, candidates, args.min_local_contrast)
+        print(f"Seed frame candidates: {before_contrast} before contrast filter; {len(candidates)} retained "
+              f"at >= {args.min_local_contrast:g} grayscale levels")
         seeds = choose_seeds(seeds_frame, roi, candidates)
         if not seeds:
             print("No beads selected; no movie recorded.")
             return 0
 
-        tracks = {i: {"confirmed_position": pos, "predicted_position": pos, "velocity": (0.0, 0.0), "missed": 0, "size": 0.0, "status": "visible"}
+        tracks = {i: {"position": pos, "missed": 0, "size": 0.0}
                   for i, pos in enumerate(seeds, 1)}
         writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"),
                                  max(1.0, applied_rate.value), (width.value, height.value))
@@ -543,8 +552,13 @@ def main():
             raise RuntimeError(f"Could not create video file: {video_path}")
         csv_handle = open(csv_path, "x", newline="", encoding="utf-8")
         csv_writer = csv.writer(csv_handle)
-        csv_writer.writerow(["frame", "elapsed_s", "track_id", "status", "confirmed_x_px", "confirmed_y_px", "predicted_x_px", "predicted_y_px", "size_px", "candidate_distances_px"])
-        print("Tracking and recording started. Use the exposure/color sliders in the live window; "
+        csv_writer.writerow(["frame", "elapsed_s", "track_id", "status", "x_px", "y_px", "size_px"])
+        candidate_log = open(candidates_log_path, "x", newline="", encoding="utf-8")
+        candidate_writer = csv.writer(candidate_log)
+        candidate_writer.writerow(["frame", "elapsed_s", "candidate_index", "x_px", "y_px", "size_px", "local_contrast_gray", "passes_contrast_filter"])
+        print(f"Original nearest-neighbor tracking (strictly under {args.match_distance:g} px); "
+              f"local-contrast floor={args.min_local_contrast:g} grayscale levels. "
+              "Use the exposure/color sliders in the live window; "
               "press Q/Esc to stop.")
         frame_no = shown = 0
         start_time = time.perf_counter()
@@ -569,8 +583,18 @@ def main():
                         previous_ptr = ptr
                         frame_no += 1
                         elapsed = time.perf_counter() - start_time
-                        candidates = detect_candidates(frame, roi, detector, args.min_size, args.max_size)
-                        visible, tracks, match_log = associate(tracks, candidates, args.match_distance, args.ambiguity_margin)
+                        raw_candidates = detect_candidates(frame, roi, detector, args.min_size, args.max_size)
+                        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+                        candidates = []
+                        for candidate_index, point in enumerate(raw_candidates, 1):
+                            contrast = measure_candidate_local_contrast(gray, point)
+                            keep = contrast >= args.min_local_contrast
+                            candidate_writer.writerow([frame_no, f"{elapsed:.6f}", candidate_index,
+                                f"{point.pt[0]:.3f}", f"{point.pt[1]:.3f}", f"{point.size:.3f}",
+                                f"{contrast:.3f}", int(keep)])
+                            if keep:
+                                candidates.append(point)
+                        visible, tracks = associate(tracks, candidates, args.match_distance)
                         now = time.perf_counter()
                         if previous_display is not None:
                             intervals.append(now - previous_display)
@@ -582,14 +606,11 @@ def main():
                         writer.write(annotated)
                         for bead_id, state in tracks.items():
                             point = visible.get(bead_id)
-                            entry = match_log[bead_id]
-                            confirmed = entry["confirmed"]
-                            predicted = entry["predicted"]
+                            status = "visible" if point is not None else "missing"
+                            position = point.pt if point is not None else state["position"]
                             size = point.size if point is not None else state.get("size", 0.0)
-                            csv_writer.writerow([frame_no, f"{elapsed:.6f}", bead_id, entry["status"],
-                                                 f"{confirmed[0]:.3f}", f"{confirmed[1]:.3f}",
-                                                 f"{predicted[0]:.3f}", f"{predicted[1]:.3f}", f"{size:.3f}",
-                                                 ";".join(f"{i}:{d:.3f}" for i,d in enumerate(entry["distances"]))])
+                            csv_writer.writerow([frame_no, f"{elapsed:.6f}", bead_id, status,
+                                                 f"{position[0]:.3f}", f"{position[1]:.3f}", f"{size:.3f}"])
                         cv2.imshow(preview_title, annotated)
                         key = cv2.waitKey(1) & 0xFF
                         if key in (27, ord("q"), ord("Q")):
@@ -618,11 +639,13 @@ def main():
         finally:
             writer.release()
             csv_handle.close()
+            candidate_log.close()
         elapsed = time.perf_counter() - start_time
         final_fps = shown / elapsed if elapsed else 0
         print(f"Finished: frames={shown}, elapsed={elapsed:.2f}s, loop/display FPS={final_fps:.2f}")
         print(f"Saved annotated movie: {video_path}")
         print(f"Saved track data: {csv_path}")
+        print(f"Saved per-frame candidate/contrast log: {candidates_log_path}")
     except KeyboardInterrupt:
         print("\nStopped by Ctrl+C; cleaning up and restoring settings.")
     except Exception as exc:
@@ -664,4 +687,5 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 

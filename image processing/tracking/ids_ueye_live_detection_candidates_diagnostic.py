@@ -1,7 +1,7 @@
-r"""Experimental IDS live manual_nn50 tracker with a local-contrast candidate filter.
+﻿r"""Live IDS bead-tracking diagnostic that visualizes every raw blob candidate.
 
 Run from the project root after closing DP2 and any other camera client:
-    .\.venv\Scripts\python.exe tracking\ids_ueye_live_bead_tracking_manual_nn50_contrast10_experiment.py
+    .\.venv\Scripts\python.exe "image processing\tracking\ids_ueye_live_detection_candidates_diagnostic.py"
 
 Uses the same validated 24-bit BGR8 camera mode and fixed white-balance gains
 as the color-control preview. Choose an ROI on the first frame, then click
@@ -114,31 +114,53 @@ def detect_candidates(frame, roi, detector, min_size, max_size):
     ]
 
 
-def measure_candidate_local_contrast(gray, point):
-    """Use the metrics diagnostic center disk minus local annulus method."""
-    cx, cy = point.pt
-    diameter = max(float(point.size), 1.0)
-    outer_r = max(5.0, diameter * 1.8)
-    x0, x1 = max(0, int(math.floor(cx-outer_r))), min(gray.shape[1], int(math.ceil(cx+outer_r+1)))
-    y0, y1 = max(0, int(math.floor(cy-outer_r))), min(gray.shape[0], int(math.ceil(cy+outer_r+1)))
-    patch = gray[y0:y1, x0:x1]
-    yy, xx = np.ogrid[y0:y1, x0:x1]
-    distance = np.sqrt((xx-cx)**2 + (yy-cy)**2)
-    core = patch[distance <= max(1.0, diameter/2.0)]
-    bg_inner = max(2.0, diameter/2.0 + 1.0)
-    background = patch[(distance >= bg_inner) & (distance <= outer_r)]
-    if core.size:
-        center_mean = float(np.mean(core))
-    else:
-        center_mean = float(gray[min(max(round(cy),0),gray.shape[0]-1), min(max(round(cx),0),gray.shape[1]-1)])
-    background_median = float(np.median(background)) if background.size else float(np.median(patch))
-    return center_mean - background_median
-
-
-def filter_candidates_by_local_contrast(frame, candidates, minimum_contrast):
-    """Keep candidates meeting the fixed diagnostic-method local contrast floor."""
+def detect_candidate_sets(frame, roi, detector, min_size, max_size):
+    """Return every raw detector keypoint and the unchanged track-eligible subset."""
+    x, y, w, h = roi
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    return [p for p in candidates if measure_candidate_local_contrast(gray, p) >= minimum_contrast]
+    points = detector.detect(gray[y:y + h, x:x + w])
+    all_points = [cv2.KeyPoint(point.pt[0] + x, point.pt[1] + y, point.size)
+                  for point in points]
+    eligible = [point for point in all_points
+                if min_size <= point.size <= max_size]
+    return all_points, eligible
+
+
+def show_candidate_diagnostics(frame, roi, all_points, min_size, max_size, title):
+    """Display raw candidates before association; green passes size filter, orange does not."""
+    view = frame.copy()
+    x, y, w, h = roi
+    cv2.rectangle(view, (x, y), (x + w - 1, y + h - 1), (255, 255, 0), 1)
+    eligible_count = 0
+    for index, point in enumerate(all_points, 1):
+        cx, cy = round(point.pt[0]), round(point.pt[1])
+        accepted = min_size <= point.size <= max_size
+        if accepted:
+            eligible_count += 1
+        color = (0, 255, 0) if accepted else (0, 165, 255)
+        radius = max(3, round(point.size / 2))
+        cv2.circle(view, (cx, cy), radius, color, 1, cv2.LINE_AA)
+        cv2.drawMarker(view, (cx, cy), color, cv2.MARKER_CROSS, 7, 1, cv2.LINE_AA)
+        cv2.putText(view, f"{index}:{point.size:.1f}px", (cx + 4, cy - 4),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.35, color, 1, cv2.LINE_AA)
+    cv2.putText(view,
+                f"Raw candidates: {len(all_points)} | tracker size-eligible: {eligible_count} "
+                f"| size-rejected: {len(all_points) - eligible_count}",
+                (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 255, 255), 1, cv2.LINE_AA)
+    cv2.imshow(title, view)
+
+
+def write_candidate_log(writer, frame_no, elapsed, all_points, min_size, max_size):
+    """Log each raw candidate; include an empty sentinel row when detector returns none."""
+    raw_count = len(all_points)
+    if not all_points:
+        writer.writerow([frame_no, f"{elapsed:.6f}", "", "", "", "", 0, 0])
+        return
+    for index, point in enumerate(all_points, 1):
+        eligible = min_size <= point.size <= max_size
+        writer.writerow([frame_no, f"{elapsed:.6f}", index,
+                         f"{point.pt[0]:.3f}", f"{point.pt[1]:.3f}",
+                         f"{point.size:.3f}", int(eligible), raw_count])
 
 
 def choose_seeds(frame, roi, candidates):
@@ -254,21 +276,20 @@ def main():
                         help="maximum detected bead diameter in output pixels")
     parser.add_argument("--match-distance", type=float, default=50.0,
                         help="maximum frame-to-frame association distance in pixels (default: 50)")
-    parser.add_argument("--min-local-contrast", type=float, default=10.0,
-                        help="reject candidates below this local grayscale contrast (default: 10)")
     parser.add_argument("--seconds", type=float, default=0.0,
                         help="optional duration after bead selection; 0 runs until Q/Esc")
     args = parser.parse_args()
     if args.exposure_ms <= 0 or args.min_size < 0 or args.max_size <= args.min_size:
         parser.error("exposure must be positive and max-size must exceed min-size")
-    if args.match_distance <= 0 or args.seconds < 0 or args.min_local_contrast < 0:
-        parser.error("match-distance must be positive; seconds and min-local-contrast must be nonnegative")
+    if args.match_distance <= 0 or args.seconds < 0:
+        parser.error("match-distance must be positive and seconds nonnegative")
 
-    output_dir = Path(__file__).resolve().parents[1] / "captures"
+    output_dir = Path(__file__).resolve().parents[2] / "captures"
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    video_path = output_dir / f"live_bead_tracking_manual_nn50_{stamp}.mp4"
-    csv_path = output_dir / f"live_bead_tracking_manual_nn50_{stamp}.csv"
+    video_path = output_dir / f"live_bead_tracking_detection_candidates_{stamp}.mp4"
+    csv_path = output_dir / f"live_bead_tracking_detection_candidates_{stamp}.csv"
+    candidates_csv_path = output_dir / f"live_bead_detection_candidates_{stamp}.csv"
 
     try:
         dll = ctypes.WinDLL(DLL_PATH)
@@ -532,12 +553,17 @@ def main():
                 raise RuntimeError("No IDS sequence frame arrived within 10 seconds")
             time.sleep(0.001)
         detector = create_detector()
+        diagnostic_title = "All blob candidates before tracking assignment"
+        cv2.namedWindow(diagnostic_title, cv2.WINDOW_NORMAL)
+        cv2.resizeWindow(diagnostic_title, min(900, width.value), min(700, height.value))
+        cv2.moveWindow(diagnostic_title, max(0, width.value + 20), 40)
         seeds_frame = first_frame.copy()
-        candidates = detect_candidates(seeds_frame, roi, detector, args.min_size, args.max_size)
-        before_contrast = len(candidates)
-        candidates = filter_candidates_by_local_contrast(seeds_frame, candidates, args.min_local_contrast)
-        print(f"Seed frame candidates: {before_contrast} before contrast filter; {len(candidates)} retained "
-              f"at >= {args.min_local_contrast:g} grayscale levels")
+        raw_candidates, candidates = detect_candidate_sets(
+            seeds_frame, roi, detector, args.min_size, args.max_size)
+        show_candidate_diagnostics(seeds_frame, roi, raw_candidates,
+                                   args.min_size, args.max_size, diagnostic_title)
+        print(f"Seed frame raw candidates: {len(raw_candidates)}; "
+              f"size-eligible for tracking: {len(candidates)}")
         seeds = choose_seeds(seeds_frame, roi, candidates)
         if not seeds:
             print("No beads selected; no movie recorded.")
@@ -552,8 +578,7 @@ def main():
         csv_handle = open(csv_path, "x", newline="", encoding="utf-8")
         csv_writer = csv.writer(csv_handle)
         csv_writer.writerow(["frame", "elapsed_s", "track_id", "status", "x_px", "y_px", "size_px"])
-        print(f"Original nearest-neighbor tracking (strictly under {args.match_distance:g} px); "
-              f"local-contrast floor={args.min_local_contrast:g} grayscale levels. "
+        print(f"Original nearest-neighbor tracking (strictly under {args.match_distance:g} px). "
               "Use the exposure/color sliders in the live window; "
               "press Q/Esc to stop.")
         frame_no = shown = 0
@@ -579,9 +604,14 @@ def main():
                         previous_ptr = ptr
                         frame_no += 1
                         elapsed = time.perf_counter() - start_time
-                        candidates = detect_candidates(frame, roi, detector, args.min_size, args.max_size)
-                        candidates = filter_candidates_by_local_contrast(frame, candidates,
-                                                                         args.min_local_contrast)
+                        raw_candidates, candidates = detect_candidate_sets(
+                            frame, roi, detector, args.min_size, args.max_size)
+                        show_candidate_diagnostics(frame, roi, raw_candidates,
+                                                   args.min_size, args.max_size, diagnostic_title)
+                        write_candidate_log(candidates_csv_writer, frame_no, elapsed,
+                                            raw_candidates, args.min_size, args.max_size)
+                        if frame_no % 35 == 0:
+                            candidates_csv_handle.flush()
                         visible, tracks = associate(tracks, candidates, args.match_distance)
                         now = time.perf_counter()
                         if previous_display is not None:
@@ -627,11 +657,13 @@ def main():
         finally:
             writer.release()
             csv_handle.close()
+            candidates_csv_handle.close()
         elapsed = time.perf_counter() - start_time
         final_fps = shown / elapsed if elapsed else 0
         print(f"Finished: frames={shown}, elapsed={elapsed:.2f}s, loop/display FPS={final_fps:.2f}")
         print(f"Saved annotated movie: {video_path}")
         print(f"Saved track data: {csv_path}")
+        print(f"Saved raw candidate log: {candidates_csv_path}")
     except KeyboardInterrupt:
         print("\nStopped by Ctrl+C; cleaning up and restoring settings.")
     except Exception as exc:

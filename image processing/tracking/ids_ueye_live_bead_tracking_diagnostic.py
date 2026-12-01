@@ -1,9 +1,9 @@
-r"""Experimental manual_nn50 tracker: size and contrast filter at seed selection only.
+﻿r"""Diagnostic clone: live Olympus SC30 IDS bead tracking with miss diagnostics.
 
 Run from the project root after closing DP2 and any other camera client:
-    .\.venv\Scripts\python.exe tracking\ids_ueye_live_bead_tracking_manual_nn50_experiment.py
+    .\.venv\Scripts\python.exe "image processing\tracking\ids_ueye_live_bead_tracking_diagnostic.py"
 
-Uses the same validated 24-bit BGR8 camera mode and fixed white-balance gains
+Uses the same acquisition settings and association logic as the working tracker. On misses, it logs full-frame candidate coordinates and saves a short unannotated frame window. Uses the same validated 24-bit BGR8 camera mode and fixed white-balance gains
 as the color-control preview. Choose an ROI on the first frame, then click
 bead centers (Enter to accept, right-click to undo, Esc to cancel). The live
 tracking window includes exposure and fixed software color-gain controls.
@@ -14,6 +14,8 @@ from __future__ import annotations
 import argparse
 import csv
 import ctypes
+from collections import deque
+import json
 from datetime import datetime
 import math
 from pathlib import Path
@@ -51,7 +53,6 @@ IS_PIXELCLOCK_CMD_SET = 6
 IS_GET_FRAMERATE = 0x8000
 BUFFER_COUNT = 8
 MAX_MISSED_FRAMES = 5
-SEED_MIN_LOCAL_CONTRAST = 10.0
 
 
 class CameraInfo(ctypes.Structure):
@@ -115,24 +116,6 @@ def detect_candidates(frame, roi, detector, min_size, max_size):
     ]
 
 
-def measure_candidate_local_contrast(gray, point):
-    """Center-disk mean minus local-annulus median, matching the diagnostics."""
-    cx, cy = point.pt
-    diameter = max(float(point.size), 1.0)
-    outer_r = max(5.0, diameter * 1.8)
-    x0, x1 = max(0, int(math.floor(cx-outer_r))), min(gray.shape[1], int(math.ceil(cx+outer_r+1)))
-    y0, y1 = max(0, int(math.floor(cy-outer_r))), min(gray.shape[0], int(math.ceil(cy+outer_r+1)))
-    patch = gray[y0:y1, x0:x1]
-    yy, xx = np.ogrid[y0:y1, x0:x1]
-    distance = np.sqrt((xx-cx)**2 + (yy-cy)**2)
-    core = patch[distance <= max(1.0, diameter/2.0)]
-    bg_inner = max(2.0, diameter/2.0 + 1.0)
-    background = patch[(distance >= bg_inner) & (distance <= outer_r)]
-    center_mean = float(np.mean(core)) if core.size else float(gray[round(cy), round(cx)])
-    background_median = float(np.median(background)) if background.size else float(np.median(patch))
-    return center_mean - background_median
-
-
 def choose_seeds(frame, roi, candidates):
     selected = []
     title = "Select beads: left click add, right click undo, Enter accept, Esc cancel"
@@ -176,13 +159,12 @@ def choose_seeds(frame, roi, candidates):
 
 
 def associate(previous, candidates, max_distance):
-    """Original manual-video greedy nearest-neighbor matcher and miss handling."""
     pairs = []
     for bead_id, state in previous.items():
         px, py = state["position"]
         for index, point in enumerate(candidates):
             distance = math.hypot(point.pt[0] - px, point.pt[1] - py)
-            if distance < max_distance:
+            if distance <= max_distance:
                 pairs.append((distance, bead_id, index))
     pairs.sort()
     assigned_ids, assigned_candidates = set(), set()
@@ -206,6 +188,18 @@ def associate(previous, candidates, max_distance):
                 "size": old.get("size", 0),
             }
     return visible, current
+
+
+def write_diagnostic_event(frames_dir, event_id, frames, manifest_writer, manifest_handle):
+    """Write an event's unannotated corrected BGR frames and a small manifest."""
+    for frame_no, elapsed, phase, frame in frames:
+        filename = f"event_{event_id:03d}_frame_{frame_no:06d}_{phase}.jpg"
+        path = frames_dir / filename
+        if not cv2.imwrite(str(path), frame, [cv2.IMWRITE_JPEG_QUALITY, 95]):
+            raise OSError(f"Could not save diagnostic frame {path}")
+        manifest_writer.writerow([event_id, frame_no, f"{elapsed:.6f}", phase, filename])
+    manifest_handle.flush()
+
 
 
 def annotate(frame, roi, visible, tracks, frame_no, fps, missed_count):
@@ -240,27 +234,38 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", default=TARGET_SERIAL)
     parser.add_argument("--exposure-ms", type=float, default=10.0)
-    parser.add_argument("--min-size", type=float, default=1.5,
+    parser.add_argument("--min-size", type=float, default=2.0,
                         help="minimum detected bead diameter in output pixels")
     parser.add_argument("--max-size", type=float, default=21.0,
                         help="maximum detected bead diameter in output pixels")
-    parser.add_argument("--seed-min-local-contrast", type=float, default=10.0,
-                        help="minimum local contrast for manual seed candidates only")
-    parser.add_argument("--match-distance", type=float, default=50.0,
-                        help="maximum frame-to-frame association distance in pixels (default: 50)")
+    parser.add_argument("--match-distance", type=float, default=25.0,
+                        help="maximum frame-to-frame association distance in pixels")
     parser.add_argument("--seconds", type=float, default=0.0,
                         help="optional duration after bead selection; 0 runs until Q/Esc")
+    parser.add_argument("--diagnostic-preroll", type=int, default=5,
+                        help="unannotated frames saved before a miss event")
+    parser.add_argument("--diagnostic-postroll", type=int, default=5,
+                        help="unannotated frames saved after the last miss in an event")
     args = parser.parse_args()
     if args.exposure_ms <= 0 or args.min_size < 0 or args.max_size <= args.min_size:
         parser.error("exposure must be positive and max-size must exceed min-size")
-    if args.match_distance <= 0 or args.seconds < 0 or args.seed_min_local_contrast < 0:
+    if args.match_distance <= 0 or args.seconds < 0:
         parser.error("match-distance must be positive and seconds nonnegative")
+    if args.diagnostic_preroll < 0 or args.diagnostic_postroll < 0:
+        parser.error("diagnostic frame counts must be nonnegative")
 
-    output_dir = Path(__file__).resolve().parents[1] / "captures"
+    output_dir = Path(__file__).resolve().parents[2] / "captures"
     output_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    video_path = output_dir / f"live_bead_tracking_manual_nn50_seedcontrast_{stamp}.mp4"
-    csv_path = output_dir / f"live_bead_tracking_manual_nn50_seedcontrast_{stamp}.csv"
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    video_path = output_dir / f"live_bead_tracking_{stamp}.mp4"
+    csv_path = output_dir / f"live_bead_tracking_{stamp}.csv"
+    diagnostics_dir = output_dir / f"live_bead_tracking_{stamp}_diagnostics"
+    diagnostics_dir.mkdir(parents=True, exist_ok=False)
+    diagnostics_csv_path = output_dir / f"live_bead_tracking_{stamp}_miss_diagnostics.csv"
+    diagnostics_frames_dir = diagnostics_dir / "unannotated_frames"
+    diagnostics_frames_dir.mkdir()
+    diagnostics_csv_handle = None
+    diagnostics_manifest_handle = None
 
     try:
         dll = ctypes.WinDLL(DLL_PATH)
@@ -526,17 +531,33 @@ def main():
         detector = create_detector()
         seeds_frame = first_frame.copy()
         candidates = detect_candidates(seeds_frame, roi, detector, args.min_size, args.max_size)
-        gray_seed = cv2.cvtColor(seeds_frame, cv2.COLOR_BGR2GRAY)
-        contrast_candidates = [p for p in candidates if measure_candidate_local_contrast(gray_seed, p) >= args.seed_min_local_contrast]
-        print(f"Seed candidates: {len(candidates)} pass size; {len(contrast_candidates)} pass size+contrast (>= {args.seed_min_local_contrast:g}).")
-        print("Contrast is used only to filter the initial selection. Tracking uses size and nearest-neighbor position.")
-        seeds = choose_seeds(seeds_frame, roi, contrast_candidates)
+        print(f"Seed frame candidates in ROI: {len(candidates)}")
+        seeds = choose_seeds(seeds_frame, roi, candidates)
         if not seeds:
             print("No beads selected; no movie recorded.")
             return 0
 
         tracks = {i: {"position": pos, "missed": 0, "size": 0.0}
                   for i, pos in enumerate(seeds, 1)}
+        diagnostics_csv_handle = diagnostics_csv_path.open("x", newline="", encoding="utf-8")
+        diagnostic_writer = csv.writer(diagnostics_csv_handle)
+        diagnostic_writer.writerow([
+            "event_id", "frame", "elapsed_s", "track_id", "miss_count",
+            "last_x_px", "last_y_px", "nearest_any_x_px", "nearest_any_y_px",
+            "nearest_any_distance_px", "nearest_any_inside_roi",
+            "nearest_inside_x_px", "nearest_inside_y_px", "nearest_inside_distance_px",
+            "nearest_outside_x_px", "nearest_outside_y_px", "nearest_outside_distance_px",
+            "candidates_inside_roi", "candidates_outside_roi", "reason", "all_candidates_json",
+        ])
+        manifest_path = diagnostics_dir / "saved_frames.csv"
+        diagnostics_manifest_handle = manifest_path.open("x", newline="", encoding="utf-8")
+        manifest_writer = csv.writer(diagnostics_manifest_handle)
+        manifest_writer.writerow(["event_id", "frame", "elapsed_s", "phase", "file"])
+        diagnostic_pre_frames = deque(maxlen=args.diagnostic_preroll)
+        diagnostic_event_frames = []
+        diagnostic_event_id = 0
+        diagnostic_post_remaining = 0
+        diagnostic_miss_rows = 0
         writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"),
                                  max(1.0, applied_rate.value), (width.value, height.value))
         if not writer.isOpened():
@@ -544,8 +565,7 @@ def main():
         csv_handle = open(csv_path, "x", newline="", encoding="utf-8")
         csv_writer = csv.writer(csv_handle)
         csv_writer.writerow(["frame", "elapsed_s", "track_id", "status", "x_px", "y_px", "size_px"])
-        print(f"Original nearest-neighbor tracking (strictly under {args.match_distance:g} px). "
-              "Use the exposure/color sliders in the live window; "
+        print("Tracking and recording started. Use the exposure/color sliders in the live window; "
               "press Q/Esc to stop.")
         frame_no = shown = 0
         start_time = time.perf_counter()
@@ -570,8 +590,94 @@ def main():
                         previous_ptr = ptr
                         frame_no += 1
                         elapsed = time.perf_counter() - start_time
+                        previous_tracks = {bead_id: dict(state) for bead_id, state in tracks.items()}
                         candidates = detect_candidates(frame, roi, detector, args.min_size, args.max_size)
                         visible, tracks = associate(tracks, candidates, args.match_distance)
+                        missed_ids = [bead_id for bead_id in tracks if bead_id not in visible]
+                        if missed_ids:
+                            if not diagnostic_event_frames:
+                                diagnostic_event_id += 1
+                                diagnostic_event_frames = [
+                                    (old_no, old_elapsed, "before", old_frame)
+                                    for old_no, old_elapsed, old_frame in diagnostic_pre_frames
+                                ]
+                            # A full-frame pass occurs only on miss frames. Matching still uses
+                            # the original ROI-only candidate list and unchanged thresholds.
+                            full_candidates = detect_candidates(
+                                frame, (0, 0, width.value, height.value), detector,
+                                args.min_size, args.max_size,
+                            )
+                            roi_x, roi_y, roi_w, roi_h = roi
+                            candidate_records = []
+                            for point in full_candidates:
+                                px, py = map(float, point.pt)
+                                candidate_records.append({
+                                    "x_px": round(px, 3), "y_px": round(py, 3),
+                                    "size_px": round(float(point.size), 3),
+                                    "inside_roi": bool(roi_x <= px < roi_x + roi_w and
+                                                       roi_y <= py < roi_y + roi_h),
+                                })
+                            inside_points = [p for p in candidate_records if p["inside_roi"]]
+                            outside_points = [p for p in candidate_records if not p["inside_roi"]]
+                            for bead_id in missed_ids:
+                                old = previous_tracks[bead_id]
+                                last_x, last_y = map(float, old["position"])
+                                def nearest(points):
+                                    if not points:
+                                        return None
+                                    return min(points, key=lambda p: math.hypot(
+                                        p["x_px"] - last_x, p["y_px"] - last_y
+                                    ))
+                                near_any = nearest(candidate_records)
+                                near_inside = nearest(inside_points)
+                                near_outside = nearest(outside_points)
+                                distance_inside = (math.hypot(near_inside["x_px"] - last_x,
+                                                               near_inside["y_px"] - last_y)
+                                                   if near_inside else None)
+                                if not candidate_records:
+                                    reason = "no_candidates_detected_in_frame"
+                                elif not inside_points:
+                                    reason = "candidates_detected_only_outside_roi"
+                                elif distance_inside > args.match_distance:
+                                    reason = "nearest_inside_candidate_rejected_by_match_distance"
+                                else:
+                                    reason = "candidate_within_distance_but_not_associated"
+                                dist_any = (math.hypot(near_any["x_px"] - last_x,
+                                                       near_any["y_px"] - last_y)
+                                            if near_any else None)
+                                dist_outside = (math.hypot(near_outside["x_px"] - last_x,
+                                                           near_outside["y_px"] - last_y)
+                                                if near_outside else None)
+                                diagnostic_writer.writerow([
+                                    diagnostic_event_id, frame_no, f"{elapsed:.6f}", bead_id,
+                                    tracks[bead_id]["missed"], f"{last_x:.3f}", f"{last_y:.3f}",
+                                    near_any["x_px"] if near_any else "",
+                                    near_any["y_px"] if near_any else "",
+                                    f"{dist_any:.3f}" if dist_any is not None else "",
+                                    near_any["inside_roi"] if near_any else "",
+                                    near_inside["x_px"] if near_inside else "",
+                                    near_inside["y_px"] if near_inside else "",
+                                    f"{distance_inside:.3f}" if distance_inside is not None else "",
+                                    near_outside["x_px"] if near_outside else "",
+                                    near_outside["y_px"] if near_outside else "",
+                                    f"{dist_outside:.3f}" if dist_outside is not None else "",
+                                    len(inside_points), len(outside_points), reason,
+                                    json.dumps(candidate_records, separators=(",", ":")),
+                                ])
+                                diagnostic_miss_rows += 1
+                            diagnostic_event_frames.append((frame_no, elapsed, "miss", frame))
+                            diagnostic_post_remaining = args.diagnostic_postroll
+                        elif diagnostic_event_frames:
+                            diagnostic_event_frames.append((frame_no, elapsed, "after", frame))
+                            diagnostic_post_remaining -= 1
+                            if diagnostic_post_remaining <= 0:
+                                write_diagnostic_event(
+                                    diagnostics_frames_dir, diagnostic_event_id,
+                                    diagnostic_event_frames, manifest_writer,
+                                    diagnostics_manifest_handle,
+                                )
+                                diagnostic_event_frames = []
+                        diagnostic_pre_frames.append((frame_no, elapsed, frame))
                         now = time.perf_counter()
                         if previous_display is not None:
                             intervals.append(now - previous_display)
@@ -614,6 +720,18 @@ def main():
                           f"missed={lost_count}", flush=True)
                     last_report = now
         finally:
+            if diagnostic_event_frames:
+                write_diagnostic_event(
+                    diagnostics_frames_dir, diagnostic_event_id,
+                    diagnostic_event_frames, manifest_writer,
+                    diagnostics_manifest_handle,
+                )
+            if diagnostics_csv_handle is not None:
+                diagnostics_csv_handle.flush()
+                diagnostics_csv_handle.close()
+            if diagnostics_manifest_handle is not None:
+                diagnostics_manifest_handle.flush()
+                diagnostics_manifest_handle.close()
             writer.release()
             csv_handle.close()
         elapsed = time.perf_counter() - start_time
@@ -621,12 +739,18 @@ def main():
         print(f"Finished: frames={shown}, elapsed={elapsed:.2f}s, loop/display FPS={final_fps:.2f}")
         print(f"Saved annotated movie: {video_path}")
         print(f"Saved track data: {csv_path}")
+        print(f"Saved {diagnostic_miss_rows} miss diagnostics: {diagnostics_csv_path}")
+        print(f"Saved unannotated miss-event frames: {diagnostics_frames_dir}")
     except KeyboardInterrupt:
         print("\nStopped by Ctrl+C; cleaning up and restoring settings.")
     except Exception as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         result = 5
     finally:
+        if diagnostics_csv_handle is not None and not diagnostics_csv_handle.closed:
+            diagnostics_csv_handle.close()
+        if diagnostics_manifest_handle is not None and not diagnostics_manifest_handle.closed:
+            diagnostics_manifest_handle.close()
         cv2.destroyAllWindows()
         stop_and_free()
         if settings_saved:

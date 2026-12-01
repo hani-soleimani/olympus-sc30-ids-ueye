@@ -1,13 +1,14 @@
-r"""Live Olympus SC30 IDS acquisition, bead tracking, and annotated MP4 recording.
+r"""Diagnostic copy of the working manual_nn50 live tracker. Logs every detector candidate,
+its distance to each previous track, the existing tracker's assignment, and missing status.
+Diagnostics do not affect tracking decisions.
 
 Run from the project root after closing DP2 and any other camera client:
-    .\.venv\Scripts\python.exe tracking\ids_ueye_live_bead_tracking_prediction_decay_experiment.py
+    .\.venv\Scripts\python.exe "image processing\tracking\ids_ueye_live_bead_tracking_manual_nn50_diagnostic.py"
 
 Uses the same validated 24-bit BGR8 camera mode and fixed white-balance gains
 as the color-control preview. Choose an ROI on the first frame, then click
 bead centers (Enter to accept, right-click to undo, Esc to cancel). The live
-tracking window includes exposure and fixed software color-gain controls. This experimental copy decays velocity by
-0.35 on uncertain frames and stops extrapolating after two such frames by default.
+tracking window includes exposure and fixed software color-gain controls.
 Press Q/Esc to finish. Camera settings are restored on exit.
 """
 from __future__ import annotations
@@ -52,8 +53,6 @@ IS_PIXELCLOCK_CMD_SET = 6
 IS_GET_FRAMERATE = 0x8000
 BUFFER_COUNT = 8
 MAX_MISSED_FRAMES = 5
-DEFAULT_VELOCITY_DECAY = 0.35
-DEFAULT_MAX_EXTRAPOLATION_FRAMES = 2
 
 
 class CameraInfo(ctypes.Structure):
@@ -159,100 +158,105 @@ def choose_seeds(frame, roi, candidates):
         cv2.destroyWindow(title)
 
 
-def advance_uncertain_prediction(state, decay_factor, max_extrapolation_frames):
-    """Advance prediction briefly with decaying velocity; never alter confirmation."""
-    uncertain = state.get("uncertain_frames", state.get("missed", 0)) + 1
-    velocity = state.get("velocity", (0.0, 0.0))
-    predicted = state["predicted_position"]
-    if uncertain <= max_extrapolation_frames:
-        velocity = (velocity[0] * decay_factor, velocity[1] * decay_factor)
-        predicted = (predicted[0] + velocity[0], predicted[1] + velocity[1])
-    else:
-        velocity = (0.0, 0.0)
-    return predicted, velocity, uncertain
+def associate(previous, candidates, max_distance):
+    """Original manual-video greedy nearest-neighbor matcher and miss handling."""
+    pairs = []
+    for bead_id, state in previous.items():
+        px, py = state["position"]
+        for index, point in enumerate(candidates):
+            distance = math.hypot(point.pt[0] - px, point.pt[1] - py)
+            if distance < max_distance:
+                pairs.append((distance, bead_id, index))
+    pairs.sort()
+    assigned_ids, assigned_candidates = set(), set()
+    matches = {}
+    for _, bead_id, index in pairs:
+        if bead_id not in assigned_ids and index not in assigned_candidates:
+            matches[bead_id] = candidates[index]
+            assigned_ids.add(bead_id)
+            assigned_candidates.add(index)
+
+    current = {}
+    visible = {}
+    for bead_id, point in matches.items():
+        state = {"position": point.pt, "missed": 0, "size": point.size}
+        current[bead_id] = state
+        visible[bead_id] = point
+    for bead_id, old in previous.items():
+        if bead_id not in current and old["missed"] < MAX_MISSED_FRAMES:
+            current[bead_id] = {
+                "position": old["position"], "missed": old["missed"] + 1,
+                "size": old.get("size", 0),
+            }
+    return visible, current
 
 
-def associate(previous, candidates, max_distance, ambiguity_margin=5.0,
-              velocity_decay=DEFAULT_VELOCITY_DECAY,
-              max_extrapolation_frames=DEFAULT_MAX_EXTRAPOLATION_FRAMES):
-    """Global one-to-one assignment; uncertain tracks use bounded, decaying prediction."""
-    import itertools
-    active = {tid: state for tid, state in previous.items()
-              if state.get("missed", 0) < MAX_MISSED_FRAMES}
-    tids = sorted(active)
-    dist = {tid: [math.hypot(p.pt[0] - active[tid]["predicted_position"][0],
-                             p.pt[1] - active[tid]["predicted_position"][1])
-                  for p in candidates] for tid in tids}
-    choices = [[None] + [i for i, d in enumerate(dist[t]) if d <= max_distance] for t in tids]
-    scored = []
-    for assignment in itertools.product(*choices):
-        used = [i for i in assignment if i is not None]
-        if len(set(used)) != len(used):
-            continue
-        cost = sum(max_distance + 1.0 if i is None else dist[t][i]
-                   for t, i in zip(tids, assignment))
-        scored.append((cost, assignment))
-    scored.sort(key=lambda x: x[0])
-    best = scored[0][1] if scored else tuple(None for _ in tids)
-    ambiguous = set()
-    for k, tid in enumerate(tids):
-        chosen = best[k]
-        if chosen is None:
-            continue
-        alternatives = [d for i, d in enumerate(dist[tid])
-                       if i != chosen and d <= max_distance]
-        if alternatives and min(alternatives) - dist[tid][chosen] <= ambiguity_margin:
-            ambiguous.add(tid)
-        competitors = [dist[other][chosen] for other in tids if other != tid]
-        if competitors and min(competitors) - dist[tid][chosen] <= ambiguity_margin:
-            ambiguous.add(tid)
-            for other in tids:
-                if other != tid and dist[other][chosen] - dist[tid][chosen] <= ambiguity_margin:
-                    ambiguous.add(other)
-    matches = {tid: candidates[best[k]] for k, tid in enumerate(tids)
-               if best[k] is not None and tid not in ambiguous}
-    visible, current, log = {}, {}, {}
-    for tid, old in active.items():
-        if tid in matches:
-            point = matches[tid]
-            pos = point.pt
-            vx = pos[0] - old["confirmed_position"][0]
-            vy = pos[1] - old["confirmed_position"][1]
-            current[tid] = {"confirmed_position": pos, "last_confirmed_position": pos,
-                            "predicted_position": pos,
-                            "velocity": (vx, vy), "missed": 0, "uncertain_frames": 0,
-                            "size": point.size, "status": "visible"}
-            visible[tid] = point
-            status = "visible"
+DIAGNOSTIC_FIELDS = [
+    "frame", "elapsed_s", "record_type", "track_id", "track_status",
+    "track_x", "track_y", "track_missed", "candidate_index", "candidate_x",
+    "candidate_y", "candidate_size", "distance_px", "within_match_limit",
+    "pair_is_assignment", "assigned_id", "candidate_assigned",
+    "candidate_unassigned", "candidate_count", "track_count",
+]
+
+
+def write_association_diagnostics(writer, frame_no, elapsed, previous, candidates,
+                                  visible, current, max_distance):
+    """Write observations after matching; diagnostic data never affects the matcher."""
+    rows = []
+    candidate_count, track_count = len(candidates), len(previous)
+    rows.append({"frame": frame_no, "elapsed_s": f"{elapsed:.6f}",
+                 "record_type": "frame", "candidate_count": candidate_count,
+                 "track_count": track_count})
+    candidate_index_by_object = {id(point): index for index, point in enumerate(candidates)}
+    assigned_by_candidate = {
+        candidate_index_by_object[id(point)]: bead_id
+        for bead_id, point in visible.items() if id(point) in candidate_index_by_object
+    }
+    for index, point in enumerate(candidates):
+        assigned_id = assigned_by_candidate.get(index, "")
+        rows.append({"frame": frame_no, "elapsed_s": f"{elapsed:.6f}",
+                     "record_type": "candidate", "candidate_index": index,
+                     "candidate_x": f"{point.pt[0]:.4f}",
+                     "candidate_y": f"{point.pt[1]:.4f}",
+                     "candidate_size": f"{point.size:.4f}",
+                     "assigned_id": assigned_id,
+                     "candidate_assigned": bool(assigned_id),
+                     "candidate_unassigned": not bool(assigned_id),
+                     "candidate_count": candidate_count, "track_count": track_count})
+        for bead_id, state in previous.items():
+            px, py = state["position"]
+            distance = math.hypot(point.pt[0] - px, point.pt[1] - py)
+            rows.append({"frame": frame_no, "elapsed_s": f"{elapsed:.6f}",
+                         "record_type": "distance", "track_id": bead_id,
+                         "track_x": f"{px:.4f}", "track_y": f"{py:.4f}",
+                         "track_missed": state["missed"], "candidate_index": index,
+                         "candidate_x": f"{point.pt[0]:.4f}",
+                         "candidate_y": f"{point.pt[1]:.4f}",
+                         "candidate_size": f"{point.size:.4f}",
+                         "distance_px": f"{distance:.4f}",
+                         "within_match_limit": distance < max_distance,
+                         "pair_is_assignment": assigned_id == bead_id,
+                         "assigned_id": assigned_id,
+                         "candidate_assigned": bool(assigned_id),
+                         "candidate_unassigned": not bool(assigned_id),
+                         "candidate_count": candidate_count, "track_count": track_count})
+    for bead_id, old in previous.items():
+        if bead_id in visible:
+            status, missed = "visible", 0
+        elif bead_id in current:
+            status, missed = "missing", current[bead_id]["missed"]
         else:
-            missed = old.get("missed", 0) + 1
-            state = {**old, "last_confirmed_position": old["confirmed_position"],
-                     "missed": missed}
-            predicted, velocity, uncertain = advance_uncertain_prediction(
-                state, velocity_decay, max_extrapolation_frames)
-            status = "ambiguous" if tid in ambiguous else "missing"
-            current[tid] = {**state, "predicted_position": predicted,
-                            "velocity": velocity, "uncertain_frames": uncertain,
-                            "status": status}
-        if current[tid]["missed"] >= MAX_MISSED_FRAMES:
-            status = "inactive"
-            current[tid]["status"] = status
-        log[tid] = {"status": status,
-                    "confirmed": current[tid]["confirmed_position"],
-                    "predicted": current[tid]["predicted_position"],
-                    "velocity": current[tid].get("velocity", (0.0, 0.0)),
-                    "uncertain_frames": current[tid].get("uncertain_frames", 0),
-                    "distances": dist.get(tid, [])}
-    for tid, old in previous.items():
-        if tid in active:
-            continue
-        current[tid] = {**old, "status": "inactive"}
-        log[tid] = {"status": "inactive", "confirmed": old["confirmed_position"],
-                    "predicted": old["predicted_position"],
-                    "velocity": old.get("velocity", (0.0, 0.0)),
-                    "uncertain_frames": old.get("uncertain_frames", old.get("missed", 0)),
-                    "distances": []}
-    return visible, current, log
+            status, missed = "dropped", old["missed"] + 1
+        rows.append({"frame": frame_no, "elapsed_s": f"{elapsed:.6f}",
+                     "record_type": "track", "track_id": bead_id,
+                     "track_status": status,
+                     "track_x": f"{old['position'][0]:.4f}",
+                     "track_y": f"{old['position'][1]:.4f}",
+                     "track_missed": missed,
+                     "candidate_count": candidate_count, "track_count": track_count})
+    writer.writerows(rows)
+
 
 def annotate(frame, roi, visible, tracks, frame_no, fps, missed_count):
     view = frame.copy()
@@ -266,10 +270,10 @@ def annotate(frame, roi, visible, tracks, frame_no, fps, missed_count):
             color = (0, 255, 0)
             label = f"T{bead_id}"
         else:
-            center = (round(state["predicted_position"][0]), round(state["predicted_position"][1]))
+            center = (round(state["position"][0]), round(state["position"][1]))
             radius = 6
-            color = (0, 165, 255) if state.get("status") == "ambiguous" else (0, 0, 255)
-            label = f"T{bead_id} {state.get('status', 'missing').upper()} {state['missed']}"
+            color = (0, 0, 255)
+            label = f"T{bead_id} LOST {state['missed']}"
         cv2.circle(view, center, radius, color, 2, cv2.LINE_AA)
         cv2.drawMarker(view, center, color, cv2.MARKER_CROSS, 10, 1, cv2.LINE_AA)
         cv2.putText(view, label, (center[0] + radius + 3, center[1] - 3),
@@ -291,28 +295,21 @@ def main():
     parser.add_argument("--max-size", type=float, default=21.0,
                         help="maximum detected bead diameter in output pixels")
     parser.add_argument("--match-distance", type=float, default=50.0,
-                        help="maximum frame-to-frame association distance in pixels")
-    parser.add_argument("--ambiguity-margin", type=float, default=5.0,
-                        help="reject assignments with a competing distance within this many pixels")
-    parser.add_argument("--velocity-decay", type=float, default=DEFAULT_VELOCITY_DECAY,
-                        help="multiply velocity by this factor on each uncertain frame (0..1)")
-    parser.add_argument("--max-extrapolation-frames", type=int, default=DEFAULT_MAX_EXTRAPOLATION_FRAMES,
-                        help="number of uncertain frames to extrapolate before holding prediction")
+                        help="maximum frame-to-frame association distance in pixels (default: 50)")
     parser.add_argument("--seconds", type=float, default=0.0,
                         help="optional duration after bead selection; 0 runs until Q/Esc")
     args = parser.parse_args()
     if args.exposure_ms <= 0 or args.min_size < 0 or args.max_size <= args.min_size:
         parser.error("exposure must be positive and max-size must exceed min-size")
-    if (args.match_distance <= 0 or args.ambiguity_margin < 0 or args.seconds < 0
-            or not 0.0 <= args.velocity_decay <= 1.0
-            or args.max_extrapolation_frames < 0):
-        parser.error("invalid matching, duration, velocity-decay, or extrapolation setting")
+    if args.match_distance <= 0 or args.seconds < 0:
+        parser.error("match-distance must be positive and seconds nonnegative")
 
-    output_dir = Path(__file__).resolve().parents[1] / "captures"
+    output_dir = Path(__file__).resolve().parents[2] / "captures"
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    video_path = output_dir / f"live_bead_tracking_{stamp}.mp4"
-    csv_path = output_dir / f"live_bead_tracking_{stamp}.csv"
+    video_path = output_dir / f"live_bead_tracking_manual_nn50_diagnostic_{stamp}.mp4"
+    csv_path = output_dir / f"live_bead_tracking_manual_nn50_diagnostic_{stamp}.csv"
+    diagnostic_path = output_dir / f"live_bead_tracking_manual_nn50_diagnostic_{stamp}_candidates.csv"
 
     try:
         dll = ctypes.WinDLL(DLL_PATH)
@@ -584,7 +581,7 @@ def main():
             print("No beads selected; no movie recorded.")
             return 0
 
-        tracks = {i: {"confirmed_position": pos, "last_confirmed_position": pos, "predicted_position": pos, "velocity": (0.0, 0.0), "missed": 0, "uncertain_frames": 0, "size": 0.0, "status": "visible"}
+        tracks = {i: {"position": pos, "missed": 0, "size": 0.0}
                   for i, pos in enumerate(seeds, 1)}
         writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"),
                                  max(1.0, applied_rate.value), (width.value, height.value))
@@ -592,8 +589,23 @@ def main():
             raise RuntimeError(f"Could not create video file: {video_path}")
         csv_handle = open(csv_path, "x", newline="", encoding="utf-8")
         csv_writer = csv.writer(csv_handle)
-        csv_writer.writerow(["frame", "elapsed_s", "track_id", "status", "confirmed_x_px", "confirmed_y_px", "predicted_x_px", "predicted_y_px", "velocity_x_px_per_frame", "velocity_y_px_per_frame", "uncertain_frames", "size_px", "candidate_distances_px"])
-        print("Tracking and recording started. Use the exposure/color sliders in the live window; "
+        csv_writer.writerow(["frame", "elapsed_s", "track_id", "status", "x_px", "y_px", "size_px"])
+        diagnostic_handle = open(diagnostic_path, "x", newline="", encoding="utf-8", buffering=1024 * 1024)
+        diagnostic_writer = csv.DictWriter(diagnostic_handle, fieldnames=DIAGNOSTIC_FIELDS)
+        diagnostic_writer.writeheader()
+        for candidate_index, point in enumerate(candidates):
+            diagnostic_writer.writerow({"frame": 0, "elapsed_s": "0.000000",
+                "record_type": "seed_candidate", "candidate_index": candidate_index,
+                "candidate_x": f"{point.pt[0]:.4f}", "candidate_y": f"{point.pt[1]:.4f}",
+                "candidate_size": f"{point.size:.4f}", "candidate_count": len(candidates),
+                "track_count": 0})
+        for bead_id, position in enumerate(seeds, 1):
+            diagnostic_writer.writerow({"frame": 0, "elapsed_s": "0.000000",
+                "record_type": "seed_selection", "track_id": bead_id,
+                "track_x": f"{position[0]:.4f}", "track_y": f"{position[1]:.4f}",
+                "candidate_count": len(candidates), "track_count": len(seeds)})
+        print(f"Original nearest-neighbor tracking (strictly under {args.match_distance:g} px). "
+              "Use the exposure/color sliders in the live window; "
               "press Q/Esc to stop.")
         frame_no = shown = 0
         start_time = time.perf_counter()
@@ -619,8 +631,18 @@ def main():
                         frame_no += 1
                         elapsed = time.perf_counter() - start_time
                         candidates = detect_candidates(frame, roi, detector, args.min_size, args.max_size)
-                        visible, tracks, match_log = associate(tracks, candidates, args.match_distance, args.ambiguity_margin,
-                                                                   args.velocity_decay, args.max_extrapolation_frames)
+                        previous_tracks = {
+                            bead_id: {"position": tuple(state["position"]),
+                                      "missed": state["missed"],
+                                      "size": state.get("size", 0.0)}
+                            for bead_id, state in tracks.items()
+                        }
+                        visible, tracks = associate(tracks, candidates, args.match_distance)
+                        write_association_diagnostics(
+                            diagnostic_writer, frame_no, elapsed, previous_tracks,
+                            candidates, visible, tracks, args.match_distance)
+                        if frame_no % 30 == 0:
+                            diagnostic_handle.flush()
                         now = time.perf_counter()
                         if previous_display is not None:
                             intervals.append(now - previous_display)
@@ -632,16 +654,11 @@ def main():
                         writer.write(annotated)
                         for bead_id, state in tracks.items():
                             point = visible.get(bead_id)
-                            entry = match_log[bead_id]
-                            confirmed = entry["confirmed"]
-                            predicted = entry["predicted"]
+                            status = "visible" if point is not None else "missing"
+                            position = point.pt if point is not None else state["position"]
                             size = point.size if point is not None else state.get("size", 0.0)
-                            csv_writer.writerow([frame_no, f"{elapsed:.6f}", bead_id, entry["status"],
-                                                 f"{confirmed[0]:.3f}", f"{confirmed[1]:.3f}",
-                                                 f"{predicted[0]:.3f}", f"{predicted[1]:.3f}",
-                                                 f"{entry['velocity'][0]:.4f}", f"{entry['velocity'][1]:.4f}",
-                                                 entry["uncertain_frames"], f"{size:.3f}",
-                                                 ";".join(f"{i}:{d:.3f}" for i,d in enumerate(entry["distances"]))])
+                            csv_writer.writerow([frame_no, f"{elapsed:.6f}", bead_id, status,
+                                                 f"{position[0]:.3f}", f"{position[1]:.3f}", f"{size:.3f}"])
                         cv2.imshow(preview_title, annotated)
                         key = cv2.waitKey(1) & 0xFF
                         if key in (27, ord("q"), ord("Q")):
@@ -670,11 +687,14 @@ def main():
         finally:
             writer.release()
             csv_handle.close()
+            diagnostic_handle.flush()
+            diagnostic_handle.close()
         elapsed = time.perf_counter() - start_time
         final_fps = shown / elapsed if elapsed else 0
         print(f"Finished: frames={shown}, elapsed={elapsed:.2f}s, loop/display FPS={final_fps:.2f}")
         print(f"Saved annotated movie: {video_path}")
         print(f"Saved track data: {csv_path}")
+        print(f"Saved candidate diagnostics: {diagnostic_path}")
     except KeyboardInterrupt:
         print("\nStopped by Ctrl+C; cleaning up and restoring settings.")
     except Exception as exc:
@@ -716,4 +736,3 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

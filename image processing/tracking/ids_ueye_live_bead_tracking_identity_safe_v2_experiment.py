@@ -1,7 +1,7 @@
 ﻿r"""Live Olympus SC30 IDS acquisition, bead tracking, and annotated MP4 recording.
 
 Run from the project root after closing DP2 and any other camera client:
-    .\.venv\Scripts\python.exe tracking\ids_ueye_live_bead_tracking_identity_safe_experiment.py
+    .\.venv\Scripts\python.exe "image processing\tracking\ids_ueye_live_bead_tracking_identity_safe_v2_experiment.py"
 
 Uses the same validated 24-bit BGR8 camera mode and fixed white-balance gains
 as the color-control preview. Choose an ROI on the first frame, then click
@@ -156,51 +156,59 @@ def choose_seeds(frame, roi, candidates):
         cv2.destroyWindow(title)
 
 
-def associate(previous, candidates, max_distance):
-    """Conservative one-to-one matching; conflicts are left unresolved."""
+def associate(previous, candidates, max_distance, ambiguity_margin=5.0):
+    """Global minimum-distance one-to-one assignment, rejecting near ties."""
+    import itertools
     active = {tid: state for tid, state in previous.items()
               if state.get("missed", 0) < MAX_MISSED_FRAMES}
-    distances = {tid: [math.hypot(p.pt[0] - state["predicted_position"][0],
-                                  p.pt[1] - state["predicted_position"][1])
-                      for p in candidates] for tid, state in active.items()}
-    edges_t = {tid: [i for i, d in enumerate(ds) if d <= max_distance]
-               for tid, ds in distances.items()}
-    edges_c = {i: [tid for tid, inds in edges_t.items() if i in inds]
-               for i in range(len(candidates))}
+    tids = sorted(active)
+    dist = {tid: [math.hypot(p.pt[0] - active[tid]["predicted_position"][0],
+                             p.pt[1] - active[tid]["predicted_position"][1])
+                  for p in candidates] for tid in tids}
+    # Enumerate one-to-one candidate assignments; None means no match. Typical selected bead counts are small.
+    choices = [[None] + [i for i,d in enumerate(dist[t]) if d <= max_distance] for t in tids]
+    scored = []
+    for assignment in itertools.product(*choices):
+        used = [i for i in assignment if i is not None]
+        if len(set(used)) != len(used):
+            continue
+        cost = sum(max_distance + 1.0 if i is None else dist[t][i]
+                   for t,i in zip(tids, assignment))
+        scored.append((cost, assignment))
+    scored.sort(key=lambda x:x[0])
+    best = scored[0][1] if scored else tuple(None for _ in tids)
     ambiguous = set()
-    for tid, inds in edges_t.items():
-        if len(inds) > 1:
+    for k,tid in enumerate(tids):
+        chosen = best[k]
+        if chosen is None:
+            continue
+        # Compare the chosen edge to the closest alternative candidate for this track.
+        alts = [d for i,d in enumerate(dist[tid]) if i != chosen and d <= max_distance]
+        if alts and min(alts) - dist[tid][chosen] <= ambiguity_margin:
             ambiguous.add(tid)
-        for i in inds:
-            if len(edges_c[i]) > 1:
-                ambiguous.update(edges_c[i])
-    matches = {}
-    for tid, inds in edges_t.items():
-        if tid not in ambiguous and len(inds) == 1 and len(edges_c[inds[0]]) == 1:
-            matches[tid] = candidates[inds[0]]
+        # A competing track must be nearly as close to the chosen candidate to make it ambiguous.
+        competitors = [dist[other][chosen] for other in tids if other != tid]
+        if competitors and min(competitors) - dist[tid][chosen] <= ambiguity_margin:
+            ambiguous.add(tid)
+            for other in tids:
+                if other != tid and dist[other][chosen] - dist[tid][chosen] <= ambiguity_margin:
+                    ambiguous.add(other)
+    matches = {tid:candidates[best[k]] for k,tid in enumerate(tids)
+               if best[k] is not None and tid not in ambiguous}
     visible, current, log = {}, {}, {}
-    for tid, old in active.items():
-        pred = old["predicted_position"]
+    for tid,old in active.items():
+        pred=old["predicted_position"]
         if tid in matches:
-            p = matches[tid]
-            pos = p.pt
-            vx, vy = pos[0] - old["confirmed_position"][0], pos[1] - old["confirmed_position"][1]
-            current[tid] = {"confirmed_position": pos, "predicted_position": pos,
-                            "velocity": (vx, vy), "missed": 0, "size": p.size, "status": "visible"}
-            visible[tid] = p
-            status = "visible"
+            p=matches[tid];pos=p.pt
+            vx,vy=pos[0]-old["confirmed_position"][0],pos[1]-old["confirmed_position"][1]
+            current[tid]={"confirmed_position":pos,"predicted_position":pos,"velocity":(vx,vy),"missed":0,"size":p.size,"status":"visible"}
+            visible[tid]=p;status="visible"
         else:
-            missed = old.get("missed", 0) + 1
-            # Keep the confirmed observation untouched; prediction is a separate field.
-            vel = old.get("velocity", (0.0, 0.0))
-            next_pred = (pred[0] + vel[0], pred[1] + vel[1])
-            status = "ambiguous" if tid in ambiguous else "missing"
-            current[tid] = {**old, "confirmed_position": old["confirmed_position"],
-                            "predicted_position": next_pred, "missed": missed, "status": status}
-        log[tid] = {"status": status, "confirmed": current[tid]["confirmed_position"],
-                    "predicted": current[tid]["predicted_position"],
-                    "distances": distances.get(tid, [])}
-    return visible, current, log
+            missed=old.get("missed",0)+1;vel=old.get("velocity",(0.0,0.0))
+            next_pred=(pred[0]+vel[0],pred[1]+vel[1]);status="ambiguous" if tid in ambiguous else "missing"
+            current[tid]={**old,"confirmed_position":old["confirmed_position"],"predicted_position":next_pred,"missed":missed,"status":status}
+        log[tid]={"status":status,"confirmed":current[tid]["confirmed_position"],"predicted":current[tid]["predicted_position"],"distances":dist.get(tid,[])}
+    return visible,current,log
 
 
 def annotate(frame, roi, visible, tracks, frame_no, fps, missed_count):
@@ -241,15 +249,17 @@ def main():
                         help="maximum detected bead diameter in output pixels")
     parser.add_argument("--match-distance", type=float, default=50.0,
                         help="maximum frame-to-frame association distance in pixels")
+    parser.add_argument("--ambiguity-margin", type=float, default=5.0,
+                        help="reject assignments with a competing distance within this many pixels")
     parser.add_argument("--seconds", type=float, default=0.0,
                         help="optional duration after bead selection; 0 runs until Q/Esc")
     args = parser.parse_args()
     if args.exposure_ms <= 0 or args.min_size < 0 or args.max_size <= args.min_size:
         parser.error("exposure must be positive and max-size must exceed min-size")
-    if args.match_distance <= 0 or args.seconds < 0:
+    if args.match_distance <= 0 or args.ambiguity_margin < 0 or args.seconds < 0:
         parser.error("match-distance must be positive and seconds nonnegative")
 
-    output_dir = Path(__file__).resolve().parents[1] / "captures"
+    output_dir = Path(__file__).resolve().parents[2] / "captures"
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     video_path = output_dir / f"live_bead_tracking_{stamp}.mp4"
@@ -560,7 +570,7 @@ def main():
                         frame_no += 1
                         elapsed = time.perf_counter() - start_time
                         candidates = detect_candidates(frame, roi, detector, args.min_size, args.max_size)
-                        visible, tracks, match_log = associate(tracks, candidates, args.match_distance)
+                        visible, tracks, match_log = associate(tracks, candidates, args.match_distance, args.ambiguity_margin)
                         now = time.perf_counter()
                         if previous_display is not None:
                             intervals.append(now - previous_display)
@@ -654,3 +664,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

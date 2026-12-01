@@ -4,7 +4,7 @@ The source CSV stores candidate distances to the old prediction, not candidate
 coordinates. Consequently this replay fixes the recorded statuses and measures
 prediction trajectories; it does not claim new assignments or detections.
 Run from the project root with the project environment:
-    .\.venv\Scripts\python.exe tracking\compare_prediction_drift_offline.py
+    .\.venv\Scripts\python.exe "image processing\tracking\compare_prediction_drift_offline.py"
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from ids_ueye_live_bead_tracking_prediction_decay_experiment import (
     associate,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parents[2]
 CSV_PATH = ROOT / "captures" / "live_bead_tracking_20261022_204735.csv"
 SCENARIOS = {2: 140, 1: 441, 3: 498, 4: 532}
 UNCERTAIN = {"ambiguous", "missing", "inactive"}

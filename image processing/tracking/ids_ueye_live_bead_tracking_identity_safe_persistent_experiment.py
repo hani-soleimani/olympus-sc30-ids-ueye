@@ -1,7 +1,7 @@
 ﻿r"""Live Olympus SC30 IDS acquisition, bead tracking, and annotated MP4 recording.
 
 Run from the project root after closing DP2 and any other camera client:
-    .\.venv\Scripts\python.exe tracking\ids_ueye_live_bead_tracking_manual_nn50_experiment.py
+    .\.venv\Scripts\python.exe "image processing\tracking\ids_ueye_live_bead_tracking_identity_safe_persistent_experiment.py"
 
 Uses the same validated 24-bit BGR8 camera mode and fixed white-balance gains
 as the color-control preview. Choose an ROI on the first frame, then click
@@ -156,37 +156,70 @@ def choose_seeds(frame, roi, candidates):
         cv2.destroyWindow(title)
 
 
-def associate(previous, candidates, max_distance):
-    """Original manual-video greedy nearest-neighbor matcher and miss handling."""
-    pairs = []
-    for bead_id, state in previous.items():
-        px, py = state["position"]
-        for index, point in enumerate(candidates):
-            distance = math.hypot(point.pt[0] - px, point.pt[1] - py)
-            if distance < max_distance:
-                pairs.append((distance, bead_id, index))
-    pairs.sort()
-    assigned_ids, assigned_candidates = set(), set()
-    matches = {}
-    for _, bead_id, index in pairs:
-        if bead_id not in assigned_ids and index not in assigned_candidates:
-            matches[bead_id] = candidates[index]
-            assigned_ids.add(bead_id)
-            assigned_candidates.add(index)
-
-    current = {}
-    visible = {}
-    for bead_id, point in matches.items():
-        state = {"position": point.pt, "missed": 0, "size": point.size}
-        current[bead_id] = state
-        visible[bead_id] = point
-    for bead_id, old in previous.items():
-        if bead_id not in current and old["missed"] < MAX_MISSED_FRAMES:
-            current[bead_id] = {
-                "position": old["position"], "missed": old["missed"] + 1,
-                "size": old.get("size", 0),
-            }
-    return visible, current
+def associate(previous, candidates, max_distance, ambiguity_margin=5.0):
+    """Global minimum-distance one-to-one assignment, rejecting near ties."""
+    import itertools
+    active = {tid: state for tid, state in previous.items()
+              if state.get("missed", 0) < MAX_MISSED_FRAMES}
+    tids = sorted(active)
+    dist = {tid: [math.hypot(p.pt[0] - active[tid]["predicted_position"][0],
+                             p.pt[1] - active[tid]["predicted_position"][1])
+                  for p in candidates] for tid in tids}
+    # Enumerate one-to-one candidate assignments; None means no match. Typical selected bead counts are small.
+    choices = [[None] + [i for i,d in enumerate(dist[t]) if d <= max_distance] for t in tids]
+    scored = []
+    for assignment in itertools.product(*choices):
+        used = [i for i in assignment if i is not None]
+        if len(set(used)) != len(used):
+            continue
+        cost = sum(max_distance + 1.0 if i is None else dist[t][i]
+                   for t,i in zip(tids, assignment))
+        scored.append((cost, assignment))
+    scored.sort(key=lambda x:x[0])
+    best = scored[0][1] if scored else tuple(None for _ in tids)
+    ambiguous = set()
+    for k,tid in enumerate(tids):
+        chosen = best[k]
+        if chosen is None:
+            continue
+        # Compare the chosen edge to the closest alternative candidate for this track.
+        alts = [d for i,d in enumerate(dist[tid]) if i != chosen and d <= max_distance]
+        if alts and min(alts) - dist[tid][chosen] <= ambiguity_margin:
+            ambiguous.add(tid)
+        # A competing track must be nearly as close to the chosen candidate to make it ambiguous.
+        competitors = [dist[other][chosen] for other in tids if other != tid]
+        if competitors and min(competitors) - dist[tid][chosen] <= ambiguity_margin:
+            ambiguous.add(tid)
+            for other in tids:
+                if other != tid and dist[other][chosen] - dist[tid][chosen] <= ambiguity_margin:
+                    ambiguous.add(other)
+    matches = {tid:candidates[best[k]] for k,tid in enumerate(tids)
+               if best[k] is not None and tid not in ambiguous}
+    visible, current, log = {}, {}, {}
+    for tid,old in active.items():
+        pred=old["predicted_position"]
+        if tid in matches:
+            p=matches[tid];pos=p.pt
+            vx,vy=pos[0]-old["confirmed_position"][0],pos[1]-old["confirmed_position"][1]
+            current[tid]={"confirmed_position":pos,"predicted_position":pos,"velocity":(vx,vy),"missed":0,"size":p.size,"status":"visible"}
+            visible[tid]=p;status="visible"
+        else:
+            missed=old.get("missed",0)+1;vel=old.get("velocity",(0.0,0.0))
+            next_pred=(pred[0]+vel[0],pred[1]+vel[1]);status="ambiguous" if tid in ambiguous else "missing"
+            current[tid]={**old,"confirmed_position":old["confirmed_position"],"predicted_position":next_pred,"missed":missed,"status":status}
+        if current[tid]["missed"] >= MAX_MISSED_FRAMES:
+            status = "inactive"
+            current[tid]["status"] = status
+        log[tid]={"status":status,"confirmed":current[tid]["confirmed_position"],"predicted":current[tid]["predicted_position"],"distances":dist.get(tid,[])}
+    # Preserve every previously selected ID permanently. Inactive IDs are not
+    # eligible for reassignment, but remain in tracks/log so each frame is written.
+    for tid, old in previous.items():
+        if tid in active:
+            continue
+        current[tid] = {**old, "status": "inactive"}
+        log[tid] = {"status": "inactive", "confirmed": old["confirmed_position"],
+                    "predicted": old["predicted_position"], "distances": []}
+    return visible,current,log
 
 
 def annotate(frame, roi, visible, tracks, frame_no, fps, missed_count):
@@ -201,10 +234,10 @@ def annotate(frame, roi, visible, tracks, frame_no, fps, missed_count):
             color = (0, 255, 0)
             label = f"T{bead_id}"
         else:
-            center = (round(state["position"][0]), round(state["position"][1]))
+            center = (round(state["predicted_position"][0]), round(state["predicted_position"][1]))
             radius = 6
-            color = (0, 0, 255)
-            label = f"T{bead_id} LOST {state['missed']}"
+            color = (0, 165, 255) if state.get("status") == "ambiguous" else (0, 0, 255)
+            label = f"T{bead_id} {state.get('status', 'missing').upper()} {state['missed']}"
         cv2.circle(view, center, radius, color, 2, cv2.LINE_AA)
         cv2.drawMarker(view, center, color, cv2.MARKER_CROSS, 10, 1, cv2.LINE_AA)
         cv2.putText(view, label, (center[0] + radius + 3, center[1] - 3),
@@ -226,20 +259,22 @@ def main():
     parser.add_argument("--max-size", type=float, default=21.0,
                         help="maximum detected bead diameter in output pixels")
     parser.add_argument("--match-distance", type=float, default=50.0,
-                        help="maximum frame-to-frame association distance in pixels (default: 50)")
+                        help="maximum frame-to-frame association distance in pixels")
+    parser.add_argument("--ambiguity-margin", type=float, default=5.0,
+                        help="reject assignments with a competing distance within this many pixels")
     parser.add_argument("--seconds", type=float, default=0.0,
                         help="optional duration after bead selection; 0 runs until Q/Esc")
     args = parser.parse_args()
     if args.exposure_ms <= 0 or args.min_size < 0 or args.max_size <= args.min_size:
         parser.error("exposure must be positive and max-size must exceed min-size")
-    if args.match_distance <= 0 or args.seconds < 0:
+    if args.match_distance <= 0 or args.ambiguity_margin < 0 or args.seconds < 0:
         parser.error("match-distance must be positive and seconds nonnegative")
 
-    output_dir = Path(__file__).resolve().parents[1] / "captures"
+    output_dir = Path(__file__).resolve().parents[2] / "captures"
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    video_path = output_dir / f"live_bead_tracking_manual_nn50_{stamp}.mp4"
-    csv_path = output_dir / f"live_bead_tracking_manual_nn50_{stamp}.csv"
+    video_path = output_dir / f"live_bead_tracking_{stamp}.mp4"
+    csv_path = output_dir / f"live_bead_tracking_{stamp}.csv"
 
     try:
         dll = ctypes.WinDLL(DLL_PATH)
@@ -511,7 +546,7 @@ def main():
             print("No beads selected; no movie recorded.")
             return 0
 
-        tracks = {i: {"position": pos, "missed": 0, "size": 0.0}
+        tracks = {i: {"confirmed_position": pos, "predicted_position": pos, "velocity": (0.0, 0.0), "missed": 0, "size": 0.0, "status": "visible"}
                   for i, pos in enumerate(seeds, 1)}
         writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"),
                                  max(1.0, applied_rate.value), (width.value, height.value))
@@ -519,9 +554,8 @@ def main():
             raise RuntimeError(f"Could not create video file: {video_path}")
         csv_handle = open(csv_path, "x", newline="", encoding="utf-8")
         csv_writer = csv.writer(csv_handle)
-        csv_writer.writerow(["frame", "elapsed_s", "track_id", "status", "x_px", "y_px", "size_px"])
-        print(f"Original nearest-neighbor tracking (strictly under {args.match_distance:g} px). "
-              "Use the exposure/color sliders in the live window; "
+        csv_writer.writerow(["frame", "elapsed_s", "track_id", "status", "confirmed_x_px", "confirmed_y_px", "predicted_x_px", "predicted_y_px", "size_px", "candidate_distances_px"])
+        print("Tracking and recording started. Use the exposure/color sliders in the live window; "
               "press Q/Esc to stop.")
         frame_no = shown = 0
         start_time = time.perf_counter()
@@ -547,7 +581,7 @@ def main():
                         frame_no += 1
                         elapsed = time.perf_counter() - start_time
                         candidates = detect_candidates(frame, roi, detector, args.min_size, args.max_size)
-                        visible, tracks = associate(tracks, candidates, args.match_distance)
+                        visible, tracks, match_log = associate(tracks, candidates, args.match_distance, args.ambiguity_margin)
                         now = time.perf_counter()
                         if previous_display is not None:
                             intervals.append(now - previous_display)
@@ -559,11 +593,14 @@ def main():
                         writer.write(annotated)
                         for bead_id, state in tracks.items():
                             point = visible.get(bead_id)
-                            status = "visible" if point is not None else "missing"
-                            position = point.pt if point is not None else state["position"]
+                            entry = match_log[bead_id]
+                            confirmed = entry["confirmed"]
+                            predicted = entry["predicted"]
                             size = point.size if point is not None else state.get("size", 0.0)
-                            csv_writer.writerow([frame_no, f"{elapsed:.6f}", bead_id, status,
-                                                 f"{position[0]:.3f}", f"{position[1]:.3f}", f"{size:.3f}"])
+                            csv_writer.writerow([frame_no, f"{elapsed:.6f}", bead_id, entry["status"],
+                                                 f"{confirmed[0]:.3f}", f"{confirmed[1]:.3f}",
+                                                 f"{predicted[0]:.3f}", f"{predicted[1]:.3f}", f"{size:.3f}",
+                                                 ";".join(f"{i}:{d:.3f}" for i,d in enumerate(entry["distances"]))])
                         cv2.imshow(preview_title, annotated)
                         key = cv2.waitKey(1) & 0xFF
                         if key in (27, ord("q"), ord("Q")):
@@ -638,3 +675,4 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

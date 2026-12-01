@@ -3,7 +3,7 @@
 Run from the olympus-sc30-ids-ueye project root after closing DP2 and any other camera client:
 
 ```powershell
-.\.venv\Scripts\python.exe tracking\ids_ueye_live_bead_tracking.py
+.\.venv\Scripts\python.exe "image processing\tracking\ids_ueye_live_bead_tracking.py"
 ```
 
 The script uses IDS continuous sequence buffers at 2×2 binning, 1024×768, 50 MHz, approximately 10 ms exposure, and the maximum frame rate reported by the driver. It processes only the newest completed frame.

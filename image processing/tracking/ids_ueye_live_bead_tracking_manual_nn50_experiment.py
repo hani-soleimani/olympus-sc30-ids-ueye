@@ -1,9 +1,7 @@
-r"""Diagnostic copy of the working manual_nn50 live tracker. Logs every detector candidate,
-its distance to each previous track, the existing tracker's assignment, and missing status.
-Diagnostics do not affect tracking decisions.
+﻿r"""Live Olympus SC30 IDS acquisition, bead tracking, and annotated MP4 recording.
 
 Run from the project root after closing DP2 and any other camera client:
-    .\.venv\Scripts\python.exe tracking\ids_ueye_live_bead_tracking_manual_nn50_diagnostic.py
+    .\.venv\Scripts\python.exe "image processing\tracking\ids_ueye_live_bead_tracking_manual_nn50_experiment.py"
 
 Uses the same validated 24-bit BGR8 camera mode and fixed white-balance gains
 as the color-control preview. Choose an ROI on the first frame, then click
@@ -191,73 +189,6 @@ def associate(previous, candidates, max_distance):
     return visible, current
 
 
-DIAGNOSTIC_FIELDS = [
-    "frame", "elapsed_s", "record_type", "track_id", "track_status",
-    "track_x", "track_y", "track_missed", "candidate_index", "candidate_x",
-    "candidate_y", "candidate_size", "distance_px", "within_match_limit",
-    "pair_is_assignment", "assigned_id", "candidate_assigned",
-    "candidate_unassigned", "candidate_count", "track_count",
-]
-
-
-def write_association_diagnostics(writer, frame_no, elapsed, previous, candidates,
-                                  visible, current, max_distance):
-    """Write observations after matching; diagnostic data never affects the matcher."""
-    rows = []
-    candidate_count, track_count = len(candidates), len(previous)
-    rows.append({"frame": frame_no, "elapsed_s": f"{elapsed:.6f}",
-                 "record_type": "frame", "candidate_count": candidate_count,
-                 "track_count": track_count})
-    candidate_index_by_object = {id(point): index for index, point in enumerate(candidates)}
-    assigned_by_candidate = {
-        candidate_index_by_object[id(point)]: bead_id
-        for bead_id, point in visible.items() if id(point) in candidate_index_by_object
-    }
-    for index, point in enumerate(candidates):
-        assigned_id = assigned_by_candidate.get(index, "")
-        rows.append({"frame": frame_no, "elapsed_s": f"{elapsed:.6f}",
-                     "record_type": "candidate", "candidate_index": index,
-                     "candidate_x": f"{point.pt[0]:.4f}",
-                     "candidate_y": f"{point.pt[1]:.4f}",
-                     "candidate_size": f"{point.size:.4f}",
-                     "assigned_id": assigned_id,
-                     "candidate_assigned": bool(assigned_id),
-                     "candidate_unassigned": not bool(assigned_id),
-                     "candidate_count": candidate_count, "track_count": track_count})
-        for bead_id, state in previous.items():
-            px, py = state["position"]
-            distance = math.hypot(point.pt[0] - px, point.pt[1] - py)
-            rows.append({"frame": frame_no, "elapsed_s": f"{elapsed:.6f}",
-                         "record_type": "distance", "track_id": bead_id,
-                         "track_x": f"{px:.4f}", "track_y": f"{py:.4f}",
-                         "track_missed": state["missed"], "candidate_index": index,
-                         "candidate_x": f"{point.pt[0]:.4f}",
-                         "candidate_y": f"{point.pt[1]:.4f}",
-                         "candidate_size": f"{point.size:.4f}",
-                         "distance_px": f"{distance:.4f}",
-                         "within_match_limit": distance < max_distance,
-                         "pair_is_assignment": assigned_id == bead_id,
-                         "assigned_id": assigned_id,
-                         "candidate_assigned": bool(assigned_id),
-                         "candidate_unassigned": not bool(assigned_id),
-                         "candidate_count": candidate_count, "track_count": track_count})
-    for bead_id, old in previous.items():
-        if bead_id in visible:
-            status, missed = "visible", 0
-        elif bead_id in current:
-            status, missed = "missing", current[bead_id]["missed"]
-        else:
-            status, missed = "dropped", old["missed"] + 1
-        rows.append({"frame": frame_no, "elapsed_s": f"{elapsed:.6f}",
-                     "record_type": "track", "track_id": bead_id,
-                     "track_status": status,
-                     "track_x": f"{old['position'][0]:.4f}",
-                     "track_y": f"{old['position'][1]:.4f}",
-                     "track_missed": missed,
-                     "candidate_count": candidate_count, "track_count": track_count})
-    writer.writerows(rows)
-
-
 def annotate(frame, roi, visible, tracks, frame_no, fps, missed_count):
     view = frame.copy()
     x, y, w, h = roi
@@ -304,12 +235,11 @@ def main():
     if args.match_distance <= 0 or args.seconds < 0:
         parser.error("match-distance must be positive and seconds nonnegative")
 
-    output_dir = Path(__file__).resolve().parents[1] / "captures"
+    output_dir = Path(__file__).resolve().parents[2] / "captures"
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    video_path = output_dir / f"live_bead_tracking_manual_nn50_diagnostic_{stamp}.mp4"
-    csv_path = output_dir / f"live_bead_tracking_manual_nn50_diagnostic_{stamp}.csv"
-    diagnostic_path = output_dir / f"live_bead_tracking_manual_nn50_diagnostic_{stamp}_candidates.csv"
+    video_path = output_dir / f"live_bead_tracking_manual_nn50_{stamp}.mp4"
+    csv_path = output_dir / f"live_bead_tracking_manual_nn50_{stamp}.csv"
 
     try:
         dll = ctypes.WinDLL(DLL_PATH)
@@ -590,20 +520,6 @@ def main():
         csv_handle = open(csv_path, "x", newline="", encoding="utf-8")
         csv_writer = csv.writer(csv_handle)
         csv_writer.writerow(["frame", "elapsed_s", "track_id", "status", "x_px", "y_px", "size_px"])
-        diagnostic_handle = open(diagnostic_path, "x", newline="", encoding="utf-8", buffering=1024 * 1024)
-        diagnostic_writer = csv.DictWriter(diagnostic_handle, fieldnames=DIAGNOSTIC_FIELDS)
-        diagnostic_writer.writeheader()
-        for candidate_index, point in enumerate(candidates):
-            diagnostic_writer.writerow({"frame": 0, "elapsed_s": "0.000000",
-                "record_type": "seed_candidate", "candidate_index": candidate_index,
-                "candidate_x": f"{point.pt[0]:.4f}", "candidate_y": f"{point.pt[1]:.4f}",
-                "candidate_size": f"{point.size:.4f}", "candidate_count": len(candidates),
-                "track_count": 0})
-        for bead_id, position in enumerate(seeds, 1):
-            diagnostic_writer.writerow({"frame": 0, "elapsed_s": "0.000000",
-                "record_type": "seed_selection", "track_id": bead_id,
-                "track_x": f"{position[0]:.4f}", "track_y": f"{position[1]:.4f}",
-                "candidate_count": len(candidates), "track_count": len(seeds)})
         print(f"Original nearest-neighbor tracking (strictly under {args.match_distance:g} px). "
               "Use the exposure/color sliders in the live window; "
               "press Q/Esc to stop.")
@@ -631,18 +547,7 @@ def main():
                         frame_no += 1
                         elapsed = time.perf_counter() - start_time
                         candidates = detect_candidates(frame, roi, detector, args.min_size, args.max_size)
-                        previous_tracks = {
-                            bead_id: {"position": tuple(state["position"]),
-                                      "missed": state["missed"],
-                                      "size": state.get("size", 0.0)}
-                            for bead_id, state in tracks.items()
-                        }
                         visible, tracks = associate(tracks, candidates, args.match_distance)
-                        write_association_diagnostics(
-                            diagnostic_writer, frame_no, elapsed, previous_tracks,
-                            candidates, visible, tracks, args.match_distance)
-                        if frame_no % 30 == 0:
-                            diagnostic_handle.flush()
                         now = time.perf_counter()
                         if previous_display is not None:
                             intervals.append(now - previous_display)
@@ -687,14 +592,11 @@ def main():
         finally:
             writer.release()
             csv_handle.close()
-            diagnostic_handle.flush()
-            diagnostic_handle.close()
         elapsed = time.perf_counter() - start_time
         final_fps = shown / elapsed if elapsed else 0
         print(f"Finished: frames={shown}, elapsed={elapsed:.2f}s, loop/display FPS={final_fps:.2f}")
         print(f"Saved annotated movie: {video_path}")
         print(f"Saved track data: {csv_path}")
-        print(f"Saved candidate diagnostics: {diagnostic_path}")
     except KeyboardInterrupt:
         print("\nStopped by Ctrl+C; cleaning up and restoring settings.")
     except Exception as exc:

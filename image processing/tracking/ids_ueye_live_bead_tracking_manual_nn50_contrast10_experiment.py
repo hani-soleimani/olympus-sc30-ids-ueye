@@ -1,7 +1,7 @@
 r"""Experimental IDS live manual_nn50 tracker with a local-contrast candidate filter.
 
 Run from the project root after closing DP2 and any other camera client:
-    .\.venv\Scripts\python.exe tracking\ids_ueye_live_bead_tracking_manual_nn50_contrast10_experiment.py
+    .\.venv\Scripts\python.exe "image processing\tracking\ids_ueye_live_bead_tracking_manual_nn50_contrast10_experiment.py"
 
 Uses the same validated 24-bit BGR8 camera mode and fixed white-balance gains
 as the color-control preview. Choose an ROI on the first frame, then click
@@ -264,12 +264,11 @@ def main():
     if args.match_distance <= 0 or args.seconds < 0 or args.min_local_contrast < 0:
         parser.error("match-distance must be positive; seconds and min-local-contrast must be nonnegative")
 
-    output_dir = Path(__file__).resolve().parents[1] / "captures"
+    output_dir = Path(__file__).resolve().parents[2] / "captures"
     output_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    video_path = output_dir / f"live_bead_tracking_manual_nn50_contrastdiag_{stamp}.mp4"
-    csv_path = output_dir / f"live_bead_tracking_manual_nn50_contrastdiag_{stamp}.csv"
-    candidates_log_path = output_dir / f"live_bead_tracking_candidates_contrastdiag_{stamp}.csv"
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    video_path = output_dir / f"live_bead_tracking_manual_nn50_{stamp}.mp4"
+    csv_path = output_dir / f"live_bead_tracking_manual_nn50_{stamp}.csv"
 
     try:
         dll = ctypes.WinDLL(DLL_PATH)
@@ -553,9 +552,6 @@ def main():
         csv_handle = open(csv_path, "x", newline="", encoding="utf-8")
         csv_writer = csv.writer(csv_handle)
         csv_writer.writerow(["frame", "elapsed_s", "track_id", "status", "x_px", "y_px", "size_px"])
-        candidate_log = open(candidates_log_path, "x", newline="", encoding="utf-8")
-        candidate_writer = csv.writer(candidate_log)
-        candidate_writer.writerow(["frame", "elapsed_s", "candidate_index", "x_px", "y_px", "size_px", "local_contrast_gray", "passes_contrast_filter"])
         print(f"Original nearest-neighbor tracking (strictly under {args.match_distance:g} px); "
               f"local-contrast floor={args.min_local_contrast:g} grayscale levels. "
               "Use the exposure/color sliders in the live window; "
@@ -583,17 +579,9 @@ def main():
                         previous_ptr = ptr
                         frame_no += 1
                         elapsed = time.perf_counter() - start_time
-                        raw_candidates = detect_candidates(frame, roi, detector, args.min_size, args.max_size)
-                        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                        candidates = []
-                        for candidate_index, point in enumerate(raw_candidates, 1):
-                            contrast = measure_candidate_local_contrast(gray, point)
-                            keep = contrast >= args.min_local_contrast
-                            candidate_writer.writerow([frame_no, f"{elapsed:.6f}", candidate_index,
-                                f"{point.pt[0]:.3f}", f"{point.pt[1]:.3f}", f"{point.size:.3f}",
-                                f"{contrast:.3f}", int(keep)])
-                            if keep:
-                                candidates.append(point)
+                        candidates = detect_candidates(frame, roi, detector, args.min_size, args.max_size)
+                        candidates = filter_candidates_by_local_contrast(frame, candidates,
+                                                                         args.min_local_contrast)
                         visible, tracks = associate(tracks, candidates, args.match_distance)
                         now = time.perf_counter()
                         if previous_display is not None:
@@ -639,13 +627,11 @@ def main():
         finally:
             writer.release()
             csv_handle.close()
-            candidate_log.close()
         elapsed = time.perf_counter() - start_time
         final_fps = shown / elapsed if elapsed else 0
         print(f"Finished: frames={shown}, elapsed={elapsed:.2f}s, loop/display FPS={final_fps:.2f}")
         print(f"Saved annotated movie: {video_path}")
         print(f"Saved track data: {csv_path}")
-        print(f"Saved per-frame candidate/contrast log: {candidates_log_path}")
     except KeyboardInterrupt:
         print("\nStopped by Ctrl+C; cleaning up and restoring settings.")
     except Exception as exc:
@@ -687,5 +673,3 @@ def main():
 
 if __name__ == "__main__":
     raise SystemExit(main())
-
-

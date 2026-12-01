@@ -1,7 +1,7 @@
-﻿r"""Live Olympus SC30 IDS acquisition, bead tracking, and annotated MP4 recording.
+r"""Experimental manual_nn50 tracker: size and contrast filter at seed selection only.
 
 Run from the project root after closing DP2 and any other camera client:
-    .\.venv\Scripts\python.exe tracking\ids_ueye_live_bead_tracking_match50_experiment.py
+    .\.venv\Scripts\python.exe "image processing\tracking\ids_ueye_live_bead_tracking_manual_nn50_seedcontrast_experiment.py"
 
 Uses the same validated 24-bit BGR8 camera mode and fixed white-balance gains
 as the color-control preview. Choose an ROI on the first frame, then click
@@ -51,6 +51,7 @@ IS_PIXELCLOCK_CMD_SET = 6
 IS_GET_FRAMERATE = 0x8000
 BUFFER_COUNT = 8
 MAX_MISSED_FRAMES = 5
+SEED_MIN_LOCAL_CONTRAST = 10.0
 
 
 class CameraInfo(ctypes.Structure):
@@ -114,6 +115,24 @@ def detect_candidates(frame, roi, detector, min_size, max_size):
     ]
 
 
+def measure_candidate_local_contrast(gray, point):
+    """Center-disk mean minus local-annulus median, matching the diagnostics."""
+    cx, cy = point.pt
+    diameter = max(float(point.size), 1.0)
+    outer_r = max(5.0, diameter * 1.8)
+    x0, x1 = max(0, int(math.floor(cx-outer_r))), min(gray.shape[1], int(math.ceil(cx+outer_r+1)))
+    y0, y1 = max(0, int(math.floor(cy-outer_r))), min(gray.shape[0], int(math.ceil(cy+outer_r+1)))
+    patch = gray[y0:y1, x0:x1]
+    yy, xx = np.ogrid[y0:y1, x0:x1]
+    distance = np.sqrt((xx-cx)**2 + (yy-cy)**2)
+    core = patch[distance <= max(1.0, diameter/2.0)]
+    bg_inner = max(2.0, diameter/2.0 + 1.0)
+    background = patch[(distance >= bg_inner) & (distance <= outer_r)]
+    center_mean = float(np.mean(core)) if core.size else float(gray[round(cy), round(cx)])
+    background_median = float(np.median(background)) if background.size else float(np.median(patch))
+    return center_mean - background_median
+
+
 def choose_seeds(frame, roi, candidates):
     selected = []
     title = "Select beads: left click add, right click undo, Enter accept, Esc cancel"
@@ -157,12 +176,13 @@ def choose_seeds(frame, roi, candidates):
 
 
 def associate(previous, candidates, max_distance):
+    """Original manual-video greedy nearest-neighbor matcher and miss handling."""
     pairs = []
     for bead_id, state in previous.items():
         px, py = state["position"]
         for index, point in enumerate(candidates):
             distance = math.hypot(point.pt[0] - px, point.pt[1] - py)
-            if distance <= max_distance:
+            if distance < max_distance:
                 pairs.append((distance, bead_id, index))
     pairs.sort()
     assigned_ids, assigned_candidates = set(), set()
@@ -220,25 +240,27 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--serial", default=TARGET_SERIAL)
     parser.add_argument("--exposure-ms", type=float, default=10.0)
-    parser.add_argument("--min-size", type=float, default=2.0,
+    parser.add_argument("--min-size", type=float, default=1.5,
                         help="minimum detected bead diameter in output pixels")
     parser.add_argument("--max-size", type=float, default=21.0,
                         help="maximum detected bead diameter in output pixels")
+    parser.add_argument("--seed-min-local-contrast", type=float, default=10.0,
+                        help="minimum local contrast for manual seed candidates only")
     parser.add_argument("--match-distance", type=float, default=50.0,
-                        help="maximum frame-to-frame association distance in pixels")
+                        help="maximum frame-to-frame association distance in pixels (default: 50)")
     parser.add_argument("--seconds", type=float, default=0.0,
                         help="optional duration after bead selection; 0 runs until Q/Esc")
     args = parser.parse_args()
     if args.exposure_ms <= 0 or args.min_size < 0 or args.max_size <= args.min_size:
         parser.error("exposure must be positive and max-size must exceed min-size")
-    if args.match_distance <= 0 or args.seconds < 0:
+    if args.match_distance <= 0 or args.seconds < 0 or args.seed_min_local_contrast < 0:
         parser.error("match-distance must be positive and seconds nonnegative")
 
-    output_dir = Path(__file__).resolve().parents[1] / "captures"
+    output_dir = Path(__file__).resolve().parents[2] / "captures"
     output_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    video_path = output_dir / f"live_bead_tracking_{stamp}.mp4"
-    csv_path = output_dir / f"live_bead_tracking_{stamp}.csv"
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+    video_path = output_dir / f"live_bead_tracking_manual_nn50_seedcontrast_{stamp}.mp4"
+    csv_path = output_dir / f"live_bead_tracking_manual_nn50_seedcontrast_{stamp}.csv"
 
     try:
         dll = ctypes.WinDLL(DLL_PATH)
@@ -504,8 +526,11 @@ def main():
         detector = create_detector()
         seeds_frame = first_frame.copy()
         candidates = detect_candidates(seeds_frame, roi, detector, args.min_size, args.max_size)
-        print(f"Seed frame candidates in ROI: {len(candidates)}")
-        seeds = choose_seeds(seeds_frame, roi, candidates)
+        gray_seed = cv2.cvtColor(seeds_frame, cv2.COLOR_BGR2GRAY)
+        contrast_candidates = [p for p in candidates if measure_candidate_local_contrast(gray_seed, p) >= args.seed_min_local_contrast]
+        print(f"Seed candidates: {len(candidates)} pass size; {len(contrast_candidates)} pass size+contrast (>= {args.seed_min_local_contrast:g}).")
+        print("Contrast is used only to filter the initial selection. Tracking uses size and nearest-neighbor position.")
+        seeds = choose_seeds(seeds_frame, roi, contrast_candidates)
         if not seeds:
             print("No beads selected; no movie recorded.")
             return 0
@@ -519,7 +544,8 @@ def main():
         csv_handle = open(csv_path, "x", newline="", encoding="utf-8")
         csv_writer = csv.writer(csv_handle)
         csv_writer.writerow(["frame", "elapsed_s", "track_id", "status", "x_px", "y_px", "size_px"])
-        print("Tracking and recording started. Use the exposure/color sliders in the live window; "
+        print(f"Original nearest-neighbor tracking (strictly under {args.match_distance:g} px). "
+              "Use the exposure/color sliders in the live window; "
               "press Q/Esc to stop.")
         frame_no = shown = 0
         start_time = time.perf_counter()

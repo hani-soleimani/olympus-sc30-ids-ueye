@@ -1,7 +1,7 @@
 r"""Raw-frame appearance diagnostic using the existing separate-size IDS tracker.
 
 Run from the project root after closing DP2 and other camera clients:
-    .\\.venv\\Scripts\\python.exe tracking\\ids_ueye_live_bead_tracking_raw_appearance_diagnostic.py
+    .\.venv\Scripts\python.exe "image processing\tracking\ids_ueye_live_bead_tracking_raw_appearance_diagnostic.py"
 
 The existing detector, 2.2-5.0 px seed gate, 2.0-5.0 px tracking gate,
 50 px greedy matcher, and five-missed-frame behavior are unchanged. Each
@@ -318,7 +318,7 @@ def main():
     if args.match_distance <= 0 or args.seconds < 0 or args.seed_min_local_contrast < 0:
         parser.error("match-distance must be positive and seconds nonnegative")
 
-    output_dir = Path(__file__).resolve().parents[1] / "captures"
+    output_dir = Path(__file__).resolve().parents[2] / "captures"
     output_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     prefix = output_dir / f"live_bead_tracking_raw_appearance_diagnostic_{stamp}"
