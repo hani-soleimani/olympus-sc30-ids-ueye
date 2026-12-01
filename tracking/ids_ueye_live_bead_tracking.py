@@ -3,9 +3,11 @@
 Run from the project root after closing DP2 and any other camera client:
     .\.venv\Scripts\python.exe tracking\ids_ueye_live_bead_tracking.py
 
-Choose an ROI on the first frame, then click bead centers (Enter to accept,
-right-click to undo, Esc to cancel). Press Q/Esc in the live window to finish.
-Camera settings are restored on exit.
+Uses the same validated 24-bit BGR8 camera mode and fixed white-balance gains
+as the color-control preview. Choose an ROI on the first frame, then click
+bead centers (Enter to accept, right-click to undo, Esc to cancel). The live
+tracking window includes exposure and fixed software color-gain controls.
+Press Q/Esc to finish. Camera settings are restored on exit.
 """
 from __future__ import annotations
 
@@ -36,6 +38,12 @@ IS_GET_BINNING = 0x8000
 IS_GET_SUPPORTED_BINNING = 0x8001
 IS_EXPOSURE_GET = 7
 IS_EXPOSURE_SET = 12
+IS_EXPOSURE_RANGE_MIN = 0x8000
+IS_EXPOSURE_RANGE_MAX = 0x8001
+IS_EXPOSURE_RANGE_INC = 0x8002
+IS_GET_COLOR_MODE = 0x8000
+IS_GET_BITS_PER_PIXEL = 0x8001
+IS_SET_CM_RGB24 = 1
 IS_PIXELCLOCK_CMD_GET_NUMBER = 1
 IS_PIXELCLOCK_CMD_GET_LIST = 2
 IS_PIXELCLOCK_CMD_GET = 5
@@ -265,7 +273,7 @@ def main():
     get_time_range = bind(dll, "is_GetFrameTimeRange", [c_int, ctypes.POINTER(ctypes.c_double),
                                                          ctypes.POINTER(ctypes.c_double),
                                                          ctypes.POINTER(ctypes.c_double)])
-    get_depth = bind(dll, "is_GetColorDepth", [c_int, ctypes.POINTER(c_int), ctypes.POINTER(c_int)])
+    set_color_mode = bind(dll, "is_SetColorMode", [c_int, c_int])
     get_aoi = bind(dll, "is_AOI", [c_int, c_uint, c_void_p, c_uint])
     alloc = bind(dll, "is_AllocImageMem", [c_int, c_int, c_int, c_int,
                                             ctypes.POINTER(c_void_p), ctypes.POINTER(c_int)])
@@ -286,7 +294,7 @@ def main():
     check("is_InitCamera", init(ctypes.byref(handle), None))
     buffers = []
     live_started = sequence_ready = settings_saved = False
-    old_binning = old_aoi = old_clock = old_exposure = old_fps = None
+    old_binning = old_aoi = old_clock = old_exposure = old_fps = old_color_mode = None
 
     def read_exposure():
         value = ctypes.c_double()
@@ -324,14 +332,16 @@ def main():
                                           ctypes.byref(old_aoi), ctypes.sizeof(old_aoi)))
         old_clock = read_clock()
         old_exposure = read_exposure()
+        old_color_mode = int(set_color_mode(handle, IS_GET_COLOR_MODE))
         old_rate = ctypes.c_double()
         check("get original FPS", set_fps(handle, ctypes.c_double(IS_GET_FRAMERATE), ctypes.byref(old_rate)))
         old_fps = old_rate.value
         if old_fps <= 0:
             raise RuntimeError("Could not read valid original frame rate; no camera settings changed")
         settings_saved = True
-        print(f"Saved settings: binning=0x{old_binning:04X}, AOI={old_aoi.s32Width}x{old_aoi.s32Height}, "
-              f"clock={old_clock} MHz, exposure={old_exposure:.3f} ms, FPS={old_fps:.3f}")
+        print(f"Saved settings: mode={old_color_mode}, binning=0x{old_binning:04X}, "
+              f"AOI={old_aoi.s32Width}x{old_aoi.s32Height}, clock={old_clock} MHz, "
+              f"exposure={old_exposure:.3f} ms, FPS={old_fps:.3f}")
 
         check("set 2x2 binning", set_binning(handle, requested_binning))
         if set_binning(handle, IS_GET_BINNING) != requested_binning:
@@ -354,25 +364,37 @@ def main():
         exposure = ctypes.c_double(args.exposure_ms)
         check("set exposure", set_exposure(handle, IS_EXPOSURE_SET, ctypes.byref(exposure), ctypes.sizeof(exposure)))
         actual_exposure = read_exposure()
+        check("set BGR8/RGB24 camera mode", set_color_mode(handle, IS_SET_CM_RGB24))
+        color_mode = int(set_color_mode(handle, IS_GET_COLOR_MODE))
+        bits_query = int(set_color_mode(handle, IS_GET_BITS_PER_PIXEL))
+        if color_mode != IS_SET_CM_RGB24 or bits_query not in (24, 174):
+            raise RuntimeError(f"BGR8 format verification failed: mode={color_mode}, bits query={bits_query}")
+        exposure_limits = {"min": 1.0, "max": 100.0, "step": 0.1}
+        for label, command in (("min", IS_EXPOSURE_RANGE_MIN),
+                               ("max", IS_EXPOSURE_RANGE_MAX),
+                               ("step", IS_EXPOSURE_RANGE_INC)):
+            value = ctypes.c_double()
+            if set_exposure(handle, command, ctypes.byref(value), ctypes.sizeof(value)) == IS_SUCCESS:
+                exposure_limits[label] = value.value
+        if exposure_limits["min"] <= 0 or exposure_limits["max"] <= exposure_limits["min"] or exposure_limits["step"] <= 0:
+            exposure_limits = {"min": 1.0, "max": 100.0, "step": 0.1}
         min_t, max_t, step_t = ctypes.c_double(), ctypes.c_double(), ctypes.c_double()
         check("get frame-time range", get_time_range(handle, ctypes.byref(min_t),
                                                       ctypes.byref(max_t), ctypes.byref(step_t)))
         target_rate = 1.0 / min_t.value
         applied_rate = ctypes.c_double()
         check("set max frame rate", set_fps(handle, target_rate, ctypes.byref(applied_rate)))
-        bits, color_mode = c_int(), c_int()
-        check("get color depth", get_depth(handle, ctypes.byref(bits), ctypes.byref(color_mode)))
         aoi = Rect()
         check("get 2x2 AOI", get_aoi(handle, IS_AOI_IMAGE_GET_AOI, ctypes.byref(aoi), ctypes.sizeof(aoi)))
-        if bits.value != 32 or color_mode.value != 0:
-            raise RuntimeError(f"unvalidated pixel format: {bits.value} bpp, color mode {color_mode.value}")
+        bits = 24
         print(f"Live format {aoi.s32Width}x{aoi.s32Height}, 2x2, 50 MHz, exposure {actual_exposure:.3f} ms, "
-              f"driver rate {applied_rate.value:.2f} FPS")
+              f"driver rate {applied_rate.value:.2f} FPS; mode={color_mode} BGR8, {bits} bpp; "
+              f"fixed gains B={1.15:.2f}, G={0.75:.2f}, R={1.16:.2f}")
 
         for _ in range(BUFFER_COUNT):
             mem, mem_id = c_void_p(), c_int()
             check("allocate image buffer", alloc(handle, aoi.s32Width, aoi.s32Height,
-                                                  bits.value, ctypes.byref(mem), ctypes.byref(mem_id)))
+                                                  bits, ctypes.byref(mem), ctypes.byref(mem_id)))
             buffers.append((mem, mem_id))
             check("add sequence buffer", add_sequence(handle, mem, mem_id.value))
             sequence_ready = True
@@ -380,43 +402,105 @@ def main():
         check("inquire image memory", inquire(handle, buffers[0][0], buffers[0][1].value,
                                               ctypes.byref(width), ctypes.byref(height),
                                               ctypes.byref(depth), ctypes.byref(pitch)))
-        if (width.value, height.value) != (aoi.s32Width, aoi.s32Height) or pitch.value < width.value * 4:
+        if (width.value, height.value, depth.value) != (aoi.s32Width, aoi.s32Height, 24) or pitch.value < width.value * 3:
             raise RuntimeError(f"buffer dimensions/pitch mismatch: {width.value}x{height.value}, pitch={pitch.value}")
 
         mapping = {mem.value: mem_id.value for mem, mem_id in buffers}
         check("start continuous capture", capture_video(handle, IS_DONT_WAIT))
         live_started = True
-        preview_title = "SC30 beads - ROI / bead selection"
+        preview_title = "SC30 live bead tracking - Q/Esc to stop"
         cv2.namedWindow(preview_title, cv2.WINDOW_NORMAL)
         cv2.resizeWindow(preview_title, width.value, height.value)
+        # Match the BGR8 color-control preview. These controls are available
+        # before ROI selection, so a dim first frame can be brightened live.
+        exposure_ui_step = 0.1
+        exposure_steps = max(1, min(5000, int(round(
+            (exposure_limits["max"] - exposure_limits["min"]) / exposure_ui_step))))
+        exposure_initial = int(round((actual_exposure - exposure_limits["min"]) /
+                                     exposure_ui_step))
+        exposure_initial = max(0, min(exposure_steps, exposure_initial))
+        cv2.createTrackbar("Exposure (ms, x0.1)", preview_title,
+                           exposure_initial, exposure_steps, lambda _value: None)
+        for name, initial in (("Blue gain x100", 115),
+                              ("Green gain x100", 75),
+                              ("Red gain x100", 116)):
+            cv2.createTrackbar(name, preview_title, initial, 250, lambda _value: None)
+        exposure_applied = actual_exposure
 
-        # Wait for one completed buffer; only the most recently completed frame is copied.
+        def update_controls():
+            nonlocal exposure_applied
+            exposure_position = cv2.getTrackbarPos("Exposure (ms, x0.1)", preview_title)
+            requested_ms = exposure_limits["min"] + exposure_position * exposure_ui_step
+            requested_ms = exposure_limits["min"] + round(
+                (requested_ms - exposure_limits["min"]) / exposure_limits["step"]
+            ) * exposure_limits["step"]
+            if abs(requested_ms - exposure_applied) >= exposure_limits["step"] * 0.5:
+                requested = ctypes.c_double(requested_ms)
+                check("set live exposure", set_exposure(handle, IS_EXPOSURE_SET,
+                    ctypes.byref(requested), ctypes.sizeof(requested)))
+                exposure_applied = read_exposure()
+                print(f"Live exposure readback: {exposure_applied:.3f} ms", flush=True)
+            gains = np.array([
+                cv2.getTrackbarPos("Blue gain x100", preview_title),
+                cv2.getTrackbarPos("Green gain x100", preview_title),
+                cv2.getTrackbarPos("Red gain x100", preview_title),
+            ], dtype=np.float32) / 100.0
+            return np.diag(gains)
+
+        roi_state = {"start": None, "end": None, "dragging": False}
+
+        def roi_mouse(event, x, y, _flags, _userdata):
+            x = max(0, min(width.value - 1, x))
+            y = max(0, min(height.value - 1, y))
+            if event == cv2.EVENT_LBUTTONDOWN:
+                roi_state["start"] = (x, y)
+                roi_state["end"] = (x, y)
+                roi_state["dragging"] = True
+            elif event == cv2.EVENT_MOUSEMOVE and roi_state["dragging"]:
+                roi_state["end"] = (x, y)
+            elif event == cv2.EVENT_LBUTTONUP and roi_state["dragging"]:
+                roi_state["end"] = (x, y)
+                roi_state["dragging"] = False
+
+        cv2.setMouseCallback(preview_title, roi_mouse)
+        print("Adjust exposure/color sliders until the beads are visible. "
+              "Drag a box around the bead area and press Enter; Esc cancels.", flush=True)
         first_frame = None
         previous_ptr = None
         wait_deadline = time.perf_counter() + 10
-        while first_frame is None and time.perf_counter() < wait_deadline:
+        while True:
+            transform = update_controls()
             active_id, active_ptr, last_ptr = c_int(), c_void_p(), c_void_p()
             rc = get_active(handle, ctypes.byref(active_id), ctypes.byref(active_ptr), ctypes.byref(last_ptr))
             ptr = last_ptr.value
-            if rc == IS_SUCCESS and ptr and ptr in mapping and lock_buffer(handle, mapping[ptr], c_void_p(ptr)) == IS_SUCCESS:
+            if (rc == IS_SUCCESS and ptr and ptr != previous_ptr and ptr in mapping and
+                    lock_buffer(handle, mapping[ptr], c_void_p(ptr)) == IS_SUCCESS):
                 payload = ctypes.string_at(ptr, pitch.value * height.value)
                 check("unlock first buffer", unlock_buffer(handle, mapping[ptr], c_void_p(ptr)))
-                bgra = np.frombuffer(payload, np.uint8).reshape(height.value, pitch.value // 4, 4)
-                first_frame = cv2.cvtColor(bgra[:, :width.value], cv2.COLOR_BGRA2BGR)
+                raw = np.frombuffer(payload, np.uint8).reshape(height.value, pitch.value)
+                first_frame = raw[:, :width.value * 3].reshape(height.value, width.value, 3).copy()
+                first_frame = cv2.transform(first_frame, transform)
                 previous_ptr = ptr
-            else:
-                cv2.waitKey(1)
-                time.sleep(0.001)
-        if first_frame is None:
-            raise RuntimeError("No IDS sequence frame arrived within 10 seconds")
-
-        print("Select the bead area (ROI) in the first image, then press Enter or Space.")
-        roi = tuple(map(int, cv2.selectROI("Select bead ROI", first_frame,
-                                           showCrosshair=True, fromCenter=False)))
-        cv2.destroyWindow("Select bead ROI")
-        if roi[2] <= 0 or roi[3] <= 0:
-            print("ROI selection cancelled; no movie recorded.")
-            return 0
+            if first_frame is not None:
+                selection_view = first_frame.copy()
+                cv2.putText(selection_view, "Adjust sliders; drag ROI; press Enter to accept, Esc to cancel",
+                            (10, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 255), 1, cv2.LINE_AA)
+                if roi_state["start"] is not None and roi_state["end"] is not None:
+                    cv2.rectangle(selection_view, roi_state["start"], roi_state["end"],
+                                  (255, 255, 0), 2)
+                cv2.imshow(preview_title, selection_view)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (27, ord("q"), ord("Q")):
+                print("ROI selection cancelled; no movie recorded.")
+                return 0
+            if key in (10, 13, 32) and roi_state["start"] and roi_state["end"]:
+                x0, y0 = roi_state["start"]
+                x1, y1 = roi_state["end"]
+                roi = (min(x0, x1), min(y0, y1), abs(x1 - x0) + 1, abs(y1 - y0) + 1)
+                break
+            if first_frame is None and time.perf_counter() >= wait_deadline:
+                raise RuntimeError("No IDS sequence frame arrived within 10 seconds")
+            time.sleep(0.001)
         detector = create_detector()
         seeds_frame = first_frame.copy()
         candidates = detect_candidates(seeds_frame, roi, detector, args.min_size, args.max_size)
@@ -435,8 +519,8 @@ def main():
         csv_handle = open(csv_path, "x", newline="", encoding="utf-8")
         csv_writer = csv.writer(csv_handle)
         csv_writer.writerow(["frame", "elapsed_s", "track_id", "status", "x_px", "y_px", "size_px"])
-        print("Tracking and recording started. Press Q/Esc in the live window to stop.")
-        cv2.setWindowTitle(preview_title, "SC30 live bead tracking - Q/Esc to stop")
+        print("Tracking and recording started. Use the exposure/color sliders in the live window; "
+              "press Q/Esc to stop.")
         frame_no = shown = 0
         start_time = time.perf_counter()
         previous_display = None
@@ -448,13 +532,15 @@ def main():
                 rc = get_active(handle, ctypes.byref(active_id), ctypes.byref(active_ptr), ctypes.byref(last_ptr))
                 ptr = last_ptr.value
                 if rc == IS_SUCCESS and ptr and ptr != previous_ptr and ptr in mapping:
+                    transform = update_controls()
                     mem_id = mapping[ptr]
                     if lock_buffer(handle, mem_id, c_void_p(ptr)) == IS_SUCCESS:
                         payload = ctypes.string_at(ptr, pitch.value * height.value)
                         unlock_rc = unlock_buffer(handle, mem_id, c_void_p(ptr))
                         check("unlock sequence buffer", unlock_rc)
-                        bgra = np.frombuffer(payload, np.uint8).reshape(height.value, pitch.value // 4, 4)
-                        frame = cv2.cvtColor(bgra[:, :width.value], cv2.COLOR_BGRA2BGR)
+                        raw = np.frombuffer(payload, np.uint8).reshape(height.value, pitch.value)
+                        frame = raw[:, :width.value * 3].reshape(height.value, width.value, 3).copy()
+                        frame = cv2.transform(frame, transform)
                         previous_ptr = ptr
                         frame_no += 1
                         elapsed = time.perf_counter() - start_time
@@ -519,6 +605,8 @@ def main():
         stop_and_free()
         if settings_saved:
             try:
+                if old_color_mode is not None:
+                    check("restore color mode", set_color_mode(handle, int(old_color_mode)))
                 check("restore binning", set_binning(handle, int(old_binning)))
                 current_aoi = Rect()
                 check("read AOI for restoration", get_aoi(handle, IS_AOI_IMAGE_GET_AOI,
